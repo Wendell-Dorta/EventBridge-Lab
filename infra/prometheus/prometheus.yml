@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: "order-producer-kotlin"
+    metrics_path: "/actuator/prometheus"
+    static_configs:
+      - targets: ["order-producer-kotlin:8080"]
+
+  - job_name: "audit-worker-dotnet"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["audit-worker-dotnet:8081"]
