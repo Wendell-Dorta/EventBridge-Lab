@@ -32,3 +32,69 @@ jobs:
       - name: Restore & Test
         working-directory: audit-worker-dotnet
         run: dotnet test --configuration Release --verbosity normal
+
+  docker-e2e:
+    name: Docker Compose E2E Flow
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and start Docker Compose stack
+        run: docker compose up --build -d
+
+      - name: Wait for services to be healthy
+        run: |
+          for i in $(seq 1 45); do
+            KOTLIN_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/actuator/health || echo "000")
+            DOTNET_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8081/health || echo "000")
+            echo "Attempt $i: kotlin=$KOTLIN_CODE dotnet=$DOTNET_CODE"
+            if [ "$KOTLIN_CODE" = "200" ] && [ "$DOTNET_CODE" = "200" ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Services did not become healthy in time"
+          exit 1
+
+      - name: Verify end-to-end order, outbox, idempotency, worker audit and metrics
+        run: |
+          set -euo pipefail
+          CREATE_CODE=$(curl -s -o /tmp/create.json -w "%{http_code}" -X POST http://localhost:8080/api/v1/orders \
+            -H "Content-Type: application/json" \
+            -H "Idempotency-Key: ci-e2e-001" \
+            -d '{"customerId":"cust-ci-01","amount":199.90,"currency":"BRL"}')
+          echo "POST create status=$CREATE_CODE body=$(cat /tmp/create.json)"
+          [ "$CREATE_CODE" = "201" ]
+
+          DUP_CODE=$(curl -s -o /tmp/dup.json -w "%{http_code}" -X POST http://localhost:8080/api/v1/orders \
+            -H "Content-Type: application/json" \
+            -H "Idempotency-Key: ci-e2e-001" \
+            -d '{"customerId":"cust-ci-01","amount":199.90,"currency":"BRL"}')
+          echo "POST duplicate status=$DUP_CODE body=$(cat /tmp/dup.json)"
+          [ "$DUP_CODE" = "200" ]
+
+          sleep 5
+
+          OUTBOX=$(curl -sSf http://localhost:8080/api/v1/outbox/stats)
+          echo "Outbox stats: $OUTBOX"
+          echo "$OUTBOX" | grep -q '"published":1'
+
+          AUDITS=$(curl -sSf http://localhost:8081/api/v1/audits)
+          echo "Worker audits: $AUDITS"
+          echo "$AUDITS" | grep -q 'ci-e2e-001'
+
+          PROM_KOTLIN=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/actuator/prometheus)
+          PROM_DOTNET=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8081/metrics)
+          echo "Metrics codes: kotlin=$PROM_KOTLIN dotnet=$PROM_DOTNET"
+          [ "$PROM_KOTLIN" = "200" ]
+          [ "$PROM_DOTNET" = "200" ]
+
+      - name: Dump compose logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail=100
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose down -v

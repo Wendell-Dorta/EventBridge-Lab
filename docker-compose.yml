@@ -12,7 +12,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eventbridge}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eventbridge} -d audit_db"]
       interval: 5s
       timeout: 5s
       retries: 10
