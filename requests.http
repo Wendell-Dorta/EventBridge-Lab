@@ -1,0 +1,63 @@
+@producerUrl = http://localhost:8080
+@workerUrl = http://localhost:8081
+@idempotencyKey = pedido-teste-001
+
+### 1. Healthcheck - Order Producer (Kotlin)
+GET {{producerUrl}}/actuator/health
+
+### 2. Healthcheck - Audit Worker (.NET 8)
+GET {{workerUrl}}/health
+
+### 3. Criar pedido (esperado: 201 Created)
+# @name createOrder
+POST {{producerUrl}}/api/v1/orders
+Content-Type: application/json
+Idempotency-Key: {{idempotencyKey}}
+
+{
+  "customerId": "cliente-wendell-01",
+  "amount": 249.90,
+  "currency": "BRL"
+}
+
+### 4. Reenviar o mesmo pedido com a mesma Idempotency-Key (esperado: 200 OK sem duplicar)
+POST {{producerUrl}}/api/v1/orders
+Content-Type: application/json
+Idempotency-Key: {{idempotencyKey}}
+
+{
+  "customerId": "cliente-wendell-01",
+  "amount": 249.90,
+  "currency": "BRL"
+}
+
+### 5. Testar validação (esperado: 400 Bad Request em ProblemDetail RFC 7807)
+POST {{producerUrl}}/api/v1/orders
+Content-Type: application/json
+
+{
+  "customerId": "",
+  "amount": -10,
+  "currency": "INVALID"
+}
+
+### 6. Listar pedidos cadastrados
+GET {{producerUrl}}/api/v1/orders
+
+### 7. Buscar pedido por ID (usa o id retornado na requisição 3)
+GET {{producerUrl}}/api/v1/orders/{{createOrder.response.body.id}}
+
+### 8. Consultar status do Transactional Outbox (pending / published / failed)
+GET {{producerUrl}}/api/v1/outbox/stats
+
+### 9. Consultar registros auditados pelo worker .NET 8
+GET {{workerUrl}}/api/v1/audits
+
+### 10. Consultar eventuais mensagens enviadas para a Dead Letter Queue (DLQ)
+GET {{workerUrl}}/api/v1/audits/dead-letters
+
+### 11. Métricas Prometheus - Order Producer (Kotlin)
+GET {{producerUrl}}/actuator/prometheus
+
+### 12. Métricas Prometheus - Audit Worker (.NET 8)
+GET {{workerUrl}}/metrics
