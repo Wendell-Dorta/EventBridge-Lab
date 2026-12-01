@@ -3,6 +3,7 @@ using EventBridge.AuditWorker.Services;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
 
 namespace EventBridge.AuditWorker.Tests;
 
