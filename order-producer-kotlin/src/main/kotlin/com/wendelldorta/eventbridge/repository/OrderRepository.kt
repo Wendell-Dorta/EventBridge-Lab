@@ -6,4 +6,5 @@ import java.util.UUID
 
 interface OrderRepository : JpaRepository<Order, UUID> {
     fun findByIdempotencyKey(idempotencyKey: String): Order?
+    fun findAllByCustomerId(customerId: String): List<Order>
 }

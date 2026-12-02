@@ -17,7 +17,7 @@ class Order(
     val id: UUID = UUID.randomUUID(),
 
     @Column(name = "customer_id", nullable = false, length = 100)
-    val customerId: String,
+    var customerId: String,
 
     @Column(nullable = false, precision = 15, scale = 2)
     val amount: BigDecimal,

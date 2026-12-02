@@ -8,7 +8,11 @@ import java.math.BigDecimal
 
 data class CreateOrderRequest(
     @field:NotBlank(message = "customerId is required")
-    @field:Size(max = 100, message = "customerId must be at most 100 characters")
+    @field:Size(min = 3, max = 100, message = "customerId must be between 3 and 100 characters")
+    @field:Pattern(
+        regexp = "^[a-zA-Z0-9._-]+$",
+        message = "customerId must contain only alphanumeric characters, dots, underscores, or hyphens"
+    )
     val customerId: String,
 
     @field:Positive(message = "amount must be greater than zero")

@@ -9,9 +9,11 @@ import com.wendelldorta.eventbridge.domain.OutboxStatus
 import com.wendelldorta.eventbridge.dto.CreateOrderRequest
 import com.wendelldorta.eventbridge.repository.OrderRepository
 import com.wendelldorta.eventbridge.repository.OutboxEventRepository
+import com.wendelldorta.eventbridge.security.AuthPrincipal
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.mockito.kotlin.any
@@ -20,6 +22,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import org.springframework.security.access.AccessDeniedException
 import java.math.BigDecimal
 
 class OrderServiceTest {
@@ -30,6 +33,9 @@ class OrderServiceTest {
         .registerKotlinModule()
         .registerModule(JavaTimeModule())
     private val meterRegistry = SimpleMeterRegistry()
+
+    private val adminPrincipal = AuthPrincipal("admin", listOf("ADMIN"), "*")
+    private val operatorPrincipal = AuthPrincipal("operator", listOf("OPERATOR"), "cust-operator-01")
 
     private val orderService = OrderService(
         orderRepository = orderRepository,
@@ -49,7 +55,7 @@ class OrderServiceTest {
         whenever(orderRepository.save(any<Order>())).thenAnswer { it.arguments[0] as Order }
         whenever(outboxEventRepository.save(any<OutboxEvent>())).thenAnswer { it.arguments[0] as OutboxEvent }
 
-        val result = orderService.createOrder(request, "idem-1")
+        val result = orderService.createOrder(request, "idem-1", adminPrincipal)
 
         assertTrue(result.created)
         assertEquals("cust-123", result.order.customerId)
@@ -83,11 +89,25 @@ class OrderServiceTest {
             amount = BigDecimal("50.00"),
             currency = "USD"
         )
-        val result = orderService.createOrder(request, "idem-dup")
+        val result = orderService.createOrder(request, "idem-dup", adminPrincipal)
 
         assertFalse(result.created)
         assertEquals(existingOrder.id, result.order.id)
         verify(orderRepository, never()).save(any())
         verify(outboxEventRepository, never()).save(any())
+    }
+
+    @Test
+    fun `should block operator from creating order outside their customerScope`() {
+        val request = CreateOrderRequest(
+            customerId = "cust-other-99",
+            amount = BigDecimal("75.00"),
+            currency = "BRL"
+        )
+
+        assertThrows(AccessDeniedException::class.java) {
+            orderService.createOrder(request, "idem-abac", operatorPrincipal)
+        }
+        verify(orderRepository, never()).save(any())
     }
 }

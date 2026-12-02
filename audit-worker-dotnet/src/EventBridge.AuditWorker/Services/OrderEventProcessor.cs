@@ -68,11 +68,14 @@ public sealed class OrderEventProcessor(
 
         AuditMetrics.EventsProcessedTotal.Inc();
         logger.LogInformation(
-            "Event audited successfully. EventId={EventId} OrderId={OrderId} Amount={Amount} {Currency} TraceId={TraceId}",
-            evt.EventId, evt.OrderId, evt.Amount, evt.Currency, record.TraceId);
+            "Event audited successfully. EventId={EventId} OrderId={OrderId} Customer={Customer} Amount={Amount} {Currency} TraceId={TraceId}",
+            evt.EventId, evt.OrderId, MaskId(record.CustomerId), evt.Amount, evt.Currency, record.TraceId);
 
         return EventProcessingOutcome.Processed;
     }
+
+    private static string MaskId(string value) =>
+        value.Length <= 4 ? "***" : $"{value[..2]}***{value[^2..]}";
 
     public async Task RecordDeadLetterAsync(
         string rawPayload,

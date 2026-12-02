@@ -45,8 +45,11 @@ services:
       RABBITMQ_PORT: 5672
       RABBITMQ_USERNAME: ${RABBITMQ_USER:-guest}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASS:-guest}
-    ports:
-      - "8080:8080"
+      JWT_SECRET: ${JWT_SECRET:-EventBridgeLabDevSecretKeyChangeInProd32Chars!}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-https://localhost}
+    expose:
+      - "8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -64,13 +67,34 @@ services:
       RabbitMq__Port: 5672
       RabbitMq__UserName: ${RABBITMQ_USER:-guest}
       RabbitMq__Password: ${RABBITMQ_PASS:-guest}
-    ports:
-      - "8081:8081"
+      Jwt__Secret: ${JWT_SECRET:-EventBridgeLabDevSecretKeyChangeInProd32Chars!}
+      Jwt__Issuer: eventbridge-lab
+    expose:
+      - "8081"
     depends_on:
       postgres:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+
+  web-frontend-angular:
+    build:
+      context: ./web-frontend-angular
+    container_name: eventbridge-web-angular
+    expose:
+      - "80"
+
+  gateway-nginx:
+    build:
+      context: ./infra/nginx
+    container_name: eventbridge-gateway-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - order-producer-kotlin
+      - audit-worker-dotnet
+      - web-frontend-angular
 
   prometheus:
     image: prom/prometheus:v2.54.1

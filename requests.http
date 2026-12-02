@@ -1,16 +1,24 @@
-@producerUrl = http://localhost:8080
-@workerUrl = http://localhost:8081
+@baseUrl = https://localhost
 @idempotencyKey = pedido-teste-001
 
-### 1. Healthcheck - Order Producer (Kotlin)
-GET {{producerUrl}}/actuator/health
+### 1. Inicializar cookie CSRF (XSRF-TOKEN)
+GET {{baseUrl}}/api/v1/auth/csrf
 
-### 2. Healthcheck - Audit Worker (.NET 8)
-GET {{workerUrl}}/health
+### 2. Login como ADMIN (emite cookies HttpOnly eb_access_token e eb_refresh_token)
+POST {{baseUrl}}/api/v1/auth/login
+Content-Type: application/json
 
-### 3. Criar pedido (esperado: 201 Created)
+{
+  "username": "admin",
+  "password": "Admin@123"
+}
+
+### 3. Consultar perfil autenticado
+GET {{baseUrl}}/api/v1/auth/me
+
+### 4. Criar pedido (requer cookie de sessão + header X-XSRF-TOKEN em clientes não-browser)
 # @name createOrder
-POST {{producerUrl}}/api/v1/orders
+POST {{baseUrl}}/api/v1/orders
 Content-Type: application/json
 Idempotency-Key: {{idempotencyKey}}
 
@@ -20,8 +28,8 @@ Idempotency-Key: {{idempotencyKey}}
   "currency": "BRL"
 }
 
-### 4. Reenviar o mesmo pedido com a mesma Idempotency-Key (esperado: 200 OK sem duplicar)
-POST {{producerUrl}}/api/v1/orders
+### 5. Reenviar pedido com mesma Idempotency-Key (esperado: 200 OK)
+POST {{baseUrl}}/api/v1/orders
 Content-Type: application/json
 Idempotency-Key: {{idempotencyKey}}
 
@@ -31,33 +39,23 @@ Idempotency-Key: {{idempotencyKey}}
   "currency": "BRL"
 }
 
-### 5. Testar validação (esperado: 400 Bad Request em ProblemDetail RFC 7807)
-POST {{producerUrl}}/api/v1/orders
-Content-Type: application/json
+### 6. Listar pedidos
+GET {{baseUrl}}/api/v1/orders
 
-{
-  "customerId": "",
-  "amount": -10,
-  "currency": "INVALID"
-}
+### 7. Consultar Outbox stats (ADMIN ou AUDITOR)
+GET {{baseUrl}}/api/v1/outbox/stats
 
-### 6. Listar pedidos cadastrados
-GET {{producerUrl}}/api/v1/orders
+### 8. Consultar auditoria consumida pelo worker .NET 8 (ADMIN ou AUDITOR)
+GET {{baseUrl}}/api/v1/audits
 
-### 7. Buscar pedido por ID (usa o id retornado na requisição 3)
-GET {{producerUrl}}/api/v1/orders/{{createOrder.response.body.id}}
+### 9. Consultar Dead Letter Queue (ADMIN ou AUDITOR)
+GET {{baseUrl}}/api/v1/audits/dead-letters
 
-### 8. Consultar status do Transactional Outbox (pending / published / failed)
-GET {{producerUrl}}/api/v1/outbox/stats
+### 10. Anonimização LGPD (somente ADMIN)
+DELETE {{baseUrl}}/api/v1/privacy/customers/cliente-wendell-01
 
-### 9. Consultar registros auditados pelo worker .NET 8
-GET {{workerUrl}}/api/v1/audits
+### 11. Rotacionar Refresh Token
+POST {{baseUrl}}/api/v1/auth/refresh
 
-### 10. Consultar eventuais mensagens enviadas para a Dead Letter Queue (DLQ)
-GET {{workerUrl}}/api/v1/audits/dead-letters
-
-### 11. Métricas Prometheus - Order Producer (Kotlin)
-GET {{producerUrl}}/actuator/prometheus
-
-### 12. Métricas Prometheus - Audit Worker (.NET 8)
-GET {{workerUrl}}/metrics
+### 12. Logout (revoga refresh token e limpa cookies)
+POST {{baseUrl}}/api/v1/auth/logout

@@ -2,63 +2,44 @@
 
 [![CI](https://github.com/Wendell-Dorta/EventBridge-Lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Wendell-Dorta/EventBridge-Lab/actions/workflows/ci.yml)
 
-Projeto de estudo focado na integração assíncrona entre dois ecossistemas diferentes: uma API em **Kotlin (Spring Boot 3)** e um worker em **C# (.NET 8)** trocando eventos pelo **RabbitMQ**.
+Projeto de estudo focado na integração assíncrona entre um front-end em **Angular + Bootstrap + TypeScript**, uma API em **Kotlin (Spring Boot 3)** e um worker em **C# (.NET 8)** trocando eventos pelo **RabbitMQ**, protegidos por um proxy reverso **Nginx (HTTPS/WAF)**.
 
-A ideia central é evitar os problemas comuns de mensageria em produção: perder eventos se o broker cair depois do `COMMIT` no banco (*dual-write*) e processar mensagens repetidas mais de uma vez.
-
-## Como funciona na prática
-
-1. O cliente envia `POST /api/v1/orders` com um header `Idempotency-Key` para a API em Kotlin.
-2. A API grava o pedido (`orders`) e o evento (`outbox_events`) na mesma transação do PostgreSQL.
-3. Um job em background (`OutboxPublisher`) lê os eventos pendentes, envia para o RabbitMQ com `X-Correlation-Id` e marca como `PUBLISHED`.
-4. O worker em .NET 8 consome a fila, valida o JSON e verifica pelo `EventId` se o evento já foi gravado em `audit_records` (idempotência).
-5. Se chegar um payload quebrado ou ocorrer erro persistente após 3 tentativas, a mensagem vai para a Dead Letter Queue (`eventbridge.orders.audit.dlq`) e fica registrada em `dead_letter_records`.
+A ideia central é resolver problemas reais de produção: evitar perda de eventos após o `COMMIT` no banco (*Transactional Outbox*), impedir processamento duplicado (idempotência no HTTP e no consumidor) e aplicar práticas completas de segurança web (JWT em cookie `HttpOnly`, rotação de refresh token, CSRF, CORS restritivo, RBAC + ABAC, CSP, Rate Limit e LGPD).
 
 ## Arquitetura
 
 ```mermaid
 flowchart LR
-    Client["Cliente HTTP"] -->|"POST /api/v1/orders"| API["order-producer-kotlin<br/>(Spring Boot 3)"]
+    Browser["Angular 19 + Bootstrap 5"] -->|"HTTPS + X-XSRF-TOKEN + Cookies HttpOnly"| Proxy["Nginx Reverse Proxy<br/>TLS + HSTS + CSP + WAF + Rate Limit"]
 
-    subgraph OrdersDB["PostgreSQL (orders_db)"]
-        Orders[(orders)]
-        Outbox[(outbox_events)]
-    end
+    Proxy -->|"/api/v1/orders, /auth, /privacy"| API["order-producer-kotlin<br/>(Spring Boot 3 + Spring Security)"]
+    Proxy -->|"/api/v1/audits"| Worker["audit-worker-dotnet<br/>(.NET 8 + JWT Auth)"]
+    Proxy -->|"/"| Browser
 
-    API -->|"Mesma transação"| Orders
-    API -->|"Mesma transação"| Outbox
-
-    Relay["OutboxPublisher"] -->|"Lê PENDING"| Outbox
-    Relay -->|"Publica JSON"| Exchange["RabbitMQ<br/>eventbridge.orders.exchange"]
-
-    Exchange --> Queue["eventbridge.orders.audit.queue"]
-    Queue -->|"Consome + Retry (3x)"| Worker["audit-worker-dotnet<br/>(.NET 8 BackgroundService)"]
-
-    Worker -->|"Erro permanente / contrato inválido"| DLQ["DLQ<br/>eventbridge.orders.audit.dlq"]
-    Worker -->|"Grava se EventId inédito"| AuditDB[("PostgreSQL (audit_db)<br/>audit_records / dead_letter_records")]
-
-    API -.->|"/actuator/prometheus"| Prom["Prometheus"]
-    Worker -.->|"/metrics"| Prom
-    Prom --> Grafana["Grafana"]
+    API -->|"Mesma transação ACID"| OrdersDB[("PostgreSQL (orders_db)<br/>orders, outbox_events, refresh_tokens")]
+    API -->|"OutboxPublisher"| Rabbit["RabbitMQ<br/>TopicExchange + DLX/DLQ"]
+    Rabbit -->|"Consome + Retry (3x)"| Worker
+    Worker -->|"Idempotência por EventId"| AuditDB[("PostgreSQL (audit_db)<br/>audit_records, dead_letter_records")]
 ```
 
 ## Stack
 
-- **Produtor:** Kotlin 1.9, Java 21, Spring Boot 3.4, Spring Data JPA, Flyway, Spring AMQP, Micrometer, SpringDoc OpenAPI.
-- **Consumidor:** C#, .NET 8, `BackgroundService`, EF Core 8 (Npgsql), `RabbitMQ.Client`, Serilog, `prometheus-net`.
-- **Infraestrutura:** PostgreSQL 16 (bancos separados `orders_db` e `audit_db`), RabbitMQ 3.13, Prometheus, Grafana e Docker Compose.
-- **Testes e CI:** JUnit 5, Mockito-Kotlin, MockMvc + H2, xUnit, FluentAssertions, EF Core InMemory e GitHub Actions.
+- **Front-end:** Angular 19 (Standalone), Bootstrap 5, TypeScript, Jasmine & Karma.
+- **Produtor:** Kotlin 1.9, Java 21, Spring Boot 3.4, Spring Security, JJWT, Spring Data JPA, Flyway, Spring AMQP, Micrometer.
+- **Consumidor:** C#, .NET 8, `BackgroundService`, JwtBearer Auth, EF Core 8 (Npgsql), `RabbitMQ.Client`, Serilog, `prometheus-net`.
+- **Gateway & Infra:** Nginx (TLS autoassinado dev, HSTS, CSP, WAF, Rate Limit), PostgreSQL 16, RabbitMQ 3.13, Prometheus, Grafana e Docker Compose.
 
 ## Estrutura de pastas
 
 ```text
 EventBridge-Lab/
-├── .github/workflows/ci.yml
+├── .github/workflows/ci.yml     # CI: Kotlin, .NET 8, Angular (Jasmine/Karma) e Docker E2E
 ├── docker-compose.yml
-├── order-producer-kotlin/     # API HTTP + Transactional Outbox
-├── audit-worker-dotnet/       # Worker RabbitMQ + Idempotência + DLQ
-├── infra/                     # Scripts de init do Postgres, Prometheus e Grafana
-└── docs/                      # Documentação técnica, ADRs e roteiro de revisão
+├── web-frontend-angular/        # Interface Angular + Bootstrap + testes Jasmine/Karma
+├── order-producer-kotlin/       # API HTTP + Security + Transactional Outbox
+├── audit-worker-dotnet/         # Worker RabbitMQ + JWT Auth + Idempotência + DLQ
+├── infra/                       # Nginx (HTTPS/WAF), init Postgres, Prometheus e Grafana
+└── docs/                        # Arquitetura, segurança, ADRs e guia de revisão
 ```
 
 ## Como rodar
@@ -69,57 +50,45 @@ EventBridge-Lab/
 docker compose up --build -d
 ```
 
-Portas expostas:
+Acesse **`https://localhost`** no navegador (aceite o alerta do certificado autoassinado de desenvolvimento local).
 
-| Serviço | Endereço | Observação |
-| :--- | :--- | :--- |
-| Order Producer (Swagger) | `http://localhost:8080/swagger-ui.html` | Métricas em `/actuator/prometheus` |
-| Audit Worker | `http://localhost:8081/api/v1/audits` | Métricas em `/metrics` |
-| RabbitMQ Management | `http://localhost:15672` | Login: `guest` / `guest` |
-| Prometheus | `http://localhost:9090` | Coleta dos dois serviços |
-| Grafana | `http://localhost:3000` | Login: `admin` / `admin` |
+Contas de laboratório disponíveis na tela de login para testar **RBAC + ABAC**:
 
-### Rodar os testes localmente (sem Docker)
+| Usuário | Senha | Perfil | Escopo |
+| :--- | :--- | :--- | :--- |
+| `admin` | `Admin@123` | `ADMIN` | Acesso total (pedidos, outbox, auditoria .NET e anonimização LGPD) |
+| `operator` | `Operator@123` | `OPERATOR` | Cria/lista pedidos apenas para `cust-operator-01` (ABAC) |
+| `auditor` | `Auditor@123` | `AUDITOR` | Somente leitura de pedidos, outbox e auditoria/DLQ |
 
-Produtor Kotlin:
+Outros serviços auxiliares locais:
+- **RabbitMQ Management:** `http://localhost:15672` (`guest` / `guest`)
+- **Prometheus:** `http://localhost:9090`
+- **Grafana:** `http://localhost:3000` (`admin` / `admin`)
+
+### Rodar os testes localmente
+
+Produtor Kotlin (`JUnit 5 + Spring Security Test + H2`):
 ```bash
 cd order-producer-kotlin
 mvn test
 ```
 
-Worker .NET 8:
+Worker .NET 8 (`xUnit + FluentAssertions + EF Core InMemory`):
 ```bash
 cd audit-worker-dotnet
 dotnet test
 ```
 
-## Testando o fluxo via curl
-
-Criar um pedido:
+Front-end Angular (`Jasmine + Karma`):
 ```bash
-curl -i -X POST http://localhost:8080/api/v1/orders \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: pedido-001" \
-  -d '{"customerId": "cliente-01", "amount": 249.90, "currency": "BRL"}'
-```
-
-Repetir com a mesma `Idempotency-Key` retorna `200 OK` com o mesmo pedido, sem duplicar registro ou evento:
-```bash
-curl -i -X POST http://localhost:8080/api/v1/orders \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: pedido-001" \
-  -d '{"customerId": "cliente-01", "amount": 249.90, "currency": "BRL"}'
-```
-
-Conferir o status do Outbox e os registros auditados pelo worker .NET:
-```bash
-curl http://localhost:8080/api/v1/outbox/stats
-curl http://localhost:8081/api/v1/audits
-curl http://localhost:8081/api/v1/audits/dead-letters
+cd web-frontend-angular
+npm ci
+npm test -- --watch=false --browsers=ChromeHeadlessCI
 ```
 
 ## Documentação
 
+- [Segurança e Privacidade (TLS, WAF, CSP, CSRF, Auth, RBAC/ABAC, LGPD)](./docs/security.md)
 - [Detalhes de arquitetura e garantias de entrega](./docs/architecture.md)
 - [Guia de revisão técnica (perguntas e respostas)](./docs/interview-guide.md)
 - [ADR 001 - Transactional Outbox](./docs/adr/001-transactional-outbox.md)

@@ -17,3 +17,6 @@ spring:
 app:
   outbox:
     scheduling-enabled: false
+  security:
+    cookie-secure: false
+    rate-limit-enabled: false

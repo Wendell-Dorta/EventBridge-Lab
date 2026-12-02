@@ -24,3 +24,9 @@ Thumbs.db
 # Env & Logs
 .env
 *.log
+
+# Node / Angular
+node_modules/
+dist/
+coverage/
+.angular/
