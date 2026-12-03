@@ -1,10 +1,12 @@
 package com.wendelldorta.eventbridge.service
 
+import com.wendelldorta.eventbridge.domain.AppUser
 import com.wendelldorta.eventbridge.domain.RefreshToken
+import com.wendelldorta.eventbridge.repository.AppUserRepository
 import com.wendelldorta.eventbridge.repository.RefreshTokenRepository
 import com.wendelldorta.eventbridge.security.AuthPrincipal
-import com.wendelldorta.eventbridge.security.DemoUserRecord
 import com.wendelldorta.eventbridge.security.JwtService
+import com.wendelldorta.eventbridge.security.RegisterRequest
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.stereotype.Service
@@ -17,6 +19,8 @@ import java.time.temporal.ChronoUnit
 import java.util.Base64
 
 class InvalidCredentialsException(message: String) : RuntimeException(message)
+class AccountLockedException(message: String) : RuntimeException(message)
+class DuplicateUserException(message: String) : RuntimeException(message)
 
 data class AuthTokensResult(
     val accessToken: String,
@@ -26,54 +30,110 @@ data class AuthTokensResult(
 
 @Service
 class AuthService(
-    private val jwtService: JwtService,
+    private val appUserRepository: AppUserRepository,
     private val refreshTokenRepository: RefreshTokenRepository,
+    private val jwtService: JwtService,
     private val passwordEncoder: PasswordEncoder,
+    private val securityAuditService: SecurityAuditService,
     @Value("\${app.security.refresh-token-days:7}") private val refreshTokenDays: Long
 ) {
     private val secureRandom = SecureRandom()
 
-    private val demoUsers: Map<String, DemoUserRecord> = mapOf(
-        "admin" to DemoUserRecord(
-            username = "admin",
-            passwordHash = passwordEncoder.encode("Admin@123"),
-            roles = listOf("ADMIN"),
-            customerScope = "*"
-        ),
-        "operator" to DemoUserRecord(
-            username = "operator",
-            passwordHash = passwordEncoder.encode("Operator@123"),
-            roles = listOf("OPERATOR"),
-            customerScope = "cust-operator-01"
-        ),
-        "auditor" to DemoUserRecord(
-            username = "auditor",
-            passwordHash = passwordEncoder.encode("Auditor@123"),
-            roles = listOf("AUDITOR"),
-            customerScope = "*"
-        )
-    )
+    companion object {
+        const val MAX_FAILED_ATTEMPTS = 5
+        const val LOCK_MINUTES = 15L
+    }
 
     @Transactional
-    fun login(username: String, rawPassword: String): AuthTokensResult {
+    fun register(request: RegisterRequest, ipAddress: String = "unknown"): AuthTokensResult {
+        val username = request.username.trim().lowercase()
+        val email = request.email.trim().lowercase()
+
+        if (appUserRepository.existsByUsernameIgnoreCase(username)) {
+            throw DuplicateUserException("Username is already registered")
+        }
+        if (appUserRepository.existsByEmailIgnoreCase(email)) {
+            throw DuplicateUserException("Email is already registered")
+        }
+
+        val user = AppUser(
+            username = username,
+            email = email,
+            passwordHash = passwordEncoder.encode(request.password),
+            roles = "OPERATOR",
+            customerScope = "cust-$username",
+            active = true,
+            lgpdConsentAt = Instant.now()
+        )
+        val saved = appUserRepository.save(user)
+        securityAuditService.record(
+            eventType = "USER_REGISTERED",
+            actor = saved.username,
+            target = saved.username,
+            ipAddress = ipAddress,
+            details = "Self-registered OPERATOR with scope ${saved.customerScope}"
+        )
+
+        return issueTokenPair(AuthPrincipal(saved.username, saved.roleList(), saved.customerScope))
+    }
+
+    @Transactional(noRollbackFor = [InvalidCredentialsException::class, AccountLockedException::class])
+    fun login(username: String, rawPassword: String, ipAddress: String = "unknown"): AuthTokensResult {
         val normalizedUser = username.trim().lowercase()
-        val user = demoUsers[normalizedUser]
-            ?: throw InvalidCredentialsException("Invalid username or password")
+        val user = appUserRepository.findByUsernameIgnoreCase(normalizedUser)
+            ?: run {
+                securityAuditService.record("LOGIN_FAILED", normalizedUser, normalizedUser, ipAddress, "Unknown user")
+                throw InvalidCredentialsException("Invalid username or password")
+            }
+
+        if (!user.active) {
+            securityAuditService.record("LOGIN_FAILED", user.username, user.username, ipAddress, "User disabled")
+            throw InvalidCredentialsException("User account is disabled")
+        }
+
+        val now = Instant.now()
+        val lockedUntil = user.lockedUntil
+        if (lockedUntil != null && lockedUntil.isAfter(now)) {
+            throw AccountLockedException("Account temporarily locked due to multiple failed login attempts")
+        }
 
         if (!passwordEncoder.matches(rawPassword, user.passwordHash)) {
+            user.failedLoginAttempts += 1
+            if (user.failedLoginAttempts >= MAX_FAILED_ATTEMPTS) {
+                user.lockedUntil = now.plus(LOCK_MINUTES, ChronoUnit.MINUTES)
+                appUserRepository.save(user)
+                securityAuditService.record(
+                    "ACCOUNT_LOCKED",
+                    user.username,
+                    user.username,
+                    ipAddress,
+                    "Locked for $LOCK_MINUTES minutes after $MAX_FAILED_ATTEMPTS failed attempts"
+                )
+                throw AccountLockedException("Account locked for $LOCK_MINUTES minutes due to repeated failed attempts")
+            }
+            appUserRepository.save(user)
+            securityAuditService.record(
+                "LOGIN_FAILED",
+                user.username,
+                user.username,
+                ipAddress,
+                "Attempt ${user.failedLoginAttempts}/$MAX_FAILED_ATTEMPTS"
+            )
             throw InvalidCredentialsException("Invalid username or password")
         }
 
-        val principal = AuthPrincipal(
-            username = user.username,
-            roles = user.roles,
-            customerScope = user.customerScope
-        )
-        return issueTokenPair(principal)
+        if (user.failedLoginAttempts > 0 || user.lockedUntil != null) {
+            user.failedLoginAttempts = 0
+            user.lockedUntil = null
+            appUserRepository.save(user)
+        }
+
+        securityAuditService.record("LOGIN_SUCCESS", user.username, user.username, ipAddress)
+        return issueTokenPair(AuthPrincipal(user.username, user.roleList(), user.customerScope))
     }
 
     @Transactional(noRollbackFor = [InvalidCredentialsException::class])
-    fun refresh(rawRefreshToken: String?): AuthTokensResult {
+    fun refresh(rawRefreshToken: String?, ipAddress: String = "unknown"): AuthTokensResult {
         if (rawRefreshToken.isNullOrBlank()) {
             throw InvalidCredentialsException("Refresh token missing")
         }
@@ -83,10 +143,16 @@ class AuthService(
             ?: throw InvalidCredentialsException("Invalid refresh token")
 
         if (stored.revoked) {
-            // Token reuse detection: revoke all active sessions for this user
             val activeTokens = refreshTokenRepository.findAllByUsernameAndRevokedFalse(stored.username)
             activeTokens.forEach { it.revoked = true }
             refreshTokenRepository.saveAll(activeTokens)
+            securityAuditService.record(
+                "TOKEN_REUSE_REVOKED",
+                stored.username,
+                stored.username,
+                ipAddress,
+                "Revoked ${activeTokens.size} active sessions after refresh token reuse"
+            )
             throw InvalidCredentialsException("Refresh token reuse detected; all sessions revoked")
         }
 
@@ -96,18 +162,14 @@ class AuthService(
             throw InvalidCredentialsException("Refresh token expired")
         }
 
-        val user = demoUsers[stored.username]
+        val user = appUserRepository.findByUsernameIgnoreCase(stored.username)
+            ?.takeIf { it.active }
             ?: throw InvalidCredentialsException("User no longer active")
 
         stored.revoked = true
         refreshTokenRepository.save(stored)
 
-        val principal = AuthPrincipal(
-            username = user.username,
-            roles = user.roles,
-            customerScope = user.customerScope
-        )
-        return issueTokenPair(principal)
+        return issueTokenPair(AuthPrincipal(user.username, user.roleList(), user.customerScope))
     }
 
     @Transactional

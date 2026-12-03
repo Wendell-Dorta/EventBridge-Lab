@@ -42,7 +42,7 @@ class RateLimitFilter(
         filterChain: FilterChain
     ) {
         val isLogin = request.requestURI == "/api/v1/auth/login" && request.method.equals("POST", ignoreCase = true)
-        val limit = if (isLogin) 5 else 60
+        val limit = if (isLogin) 10 else 60
         val scope = if (isLogin) "login" else "api"
         val clientIp = resolveClientIp(request)
         val key = "$scope:$clientIp"

@@ -7,12 +7,16 @@ target/
 .mvn/wrapper/maven-wrapper.jar
 
 # .NET
-bin/
-obj/
+audit-worker-dotnet/**/bin/
+audit-worker-dotnet/**/obj/
 *.user
 *.suo
 TestResults/
 *.trx
+
+# Rails
+notifications-service-rails/tmp/
+notifications-service-rails/log/
 
 # IDEs & OS
 .idea/

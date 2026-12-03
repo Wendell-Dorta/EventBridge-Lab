@@ -1,7 +1,7 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable, catchError, of, tap } from 'rxjs';
-import { LoginPayload, UserProfile } from '../models/api.models';
+import { LoginPayload, RegisterPayload, UserProfile } from '../models/api.models';
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
@@ -13,6 +13,12 @@ export class AuthService {
 
   initCsrf(): Observable<{ token: string }> {
     return this.http.get<{ token: string }>('/api/v1/auth/csrf', { withCredentials: true });
+  }
+
+  register(payload: RegisterPayload): Observable<UserProfile> {
+    return this.http
+      .post<UserProfile>('/api/v1/auth/register', payload, { withCredentials: true })
+      .pipe(tap((profile) => this._user.set(profile)));
   }
 
   login(payload: LoginPayload): Observable<UserProfile> {

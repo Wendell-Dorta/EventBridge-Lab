@@ -107,4 +107,48 @@ public sealed class OrderEventProcessorTests
         dlq.ErrorReason.Should().Be("Invalid contract");
         dlq.TraceId.Should().Be("trace-dlq-1");
     }
+
+    [Fact]
+    public async Task ProcessAsync_ShouldPersistOrderCancelledAsDistinctAuditEvent()
+    {
+        await using var db = CreateInMemoryDbContext();
+        var processor = new OrderEventProcessor(db, NullLogger<OrderEventProcessor>.Instance);
+
+        var orderId = Guid.NewGuid();
+        var createdJson = $$"""
+            {
+              "eventId": "{{Guid.NewGuid()}}",
+              "schemaVersion": "1.0",
+              "eventType": "order.created",
+              "occurredAt": "2026-12-03T18:00:00Z",
+              "orderId": "{{orderId}}",
+              "customerId": "cust-cancel-01",
+              "amount": 100.00,
+              "currency": "BRL",
+              "traceId": "trace-create-01"
+            }
+            """;
+
+        var cancelledJson = $$"""
+            {
+              "eventId": "{{Guid.NewGuid()}}",
+              "schemaVersion": "1.0",
+              "eventType": "order.cancelled",
+              "occurredAt": "2026-12-03T18:05:00Z",
+              "orderId": "{{orderId}}",
+              "customerId": "cust-cancel-01",
+              "amount": 100.00,
+              "currency": "BRL",
+              "traceId": "cancel-{{orderId}}"
+            }
+            """;
+
+        (await processor.ProcessAsync(createdJson)).Should().Be(EventProcessingOutcome.Processed);
+        (await processor.ProcessAsync(cancelledJson)).Should().Be(EventProcessingOutcome.Processed);
+
+        var records = await db.AuditRecords.OrderBy(x => x.OccurredAt).ToListAsync();
+        records.Should().HaveCount(2);
+        records[0].EventType.Should().Be("order.created");
+        records[1].EventType.Should().Be("order.cancelled");
+    }
 }

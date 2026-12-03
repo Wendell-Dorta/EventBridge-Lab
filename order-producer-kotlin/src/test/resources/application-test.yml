@@ -20,3 +20,6 @@ app:
   security:
     cookie-secure: false
     rate-limit-enabled: false
+    bootstrap-admin-username: admin
+    bootstrap-admin-email: admin@eventbridge.local
+    bootstrap-admin-password: Admin@Test123!

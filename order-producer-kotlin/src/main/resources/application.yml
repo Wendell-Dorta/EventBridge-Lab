@@ -63,3 +63,6 @@ app:
     cookie-secure: ${COOKIE_SECURE:false}
     cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:https://localhost,http://localhost:4200}
     rate-limit-enabled: ${RATE_LIMIT_ENABLED:true}
+    bootstrap-admin-username: ${BOOTSTRAP_ADMIN_USERNAME:admin}
+    bootstrap-admin-email: ${BOOTSTRAP_ADMIN_EMAIL:admin@eventbridge.local}
+    bootstrap-admin-password: ${BOOTSTRAP_ADMIN_PASSWORD:}

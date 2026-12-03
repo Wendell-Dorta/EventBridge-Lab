@@ -13,5 +13,6 @@ WORKDIR /app
 COPY --from=build /app/publish .
 ENV ASPNETCORE_URLS=http://+:8081
 EXPOSE 8081
+USER app
 
 ENTRYPOINT ["dotnet", "EventBridge.AuditWorker.dll"]

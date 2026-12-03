@@ -112,5 +112,8 @@ public sealed class OrderEventProcessor(
 
         if (string.IsNullOrWhiteSpace(evt.Currency) || evt.Currency.Trim().Length != 3)
             throw new InvalidEventContractException("currency must be a valid 3-letter ISO code.");
+
+        if (string.IsNullOrWhiteSpace(evt.EventType))
+            throw new InvalidEventContractException("eventType is required.");
     }
 }

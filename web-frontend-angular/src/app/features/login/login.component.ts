@@ -1,20 +1,13 @@
 import { Component, OnInit, inject, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
-import { Router } from '@angular/router';
+import { Router, RouterLink } from '@angular/router';
 import { AuthService } from '../../core/services/auth.service';
-
-interface DemoAccount {
-  label: string;
-  username: string;
-  password: string;
-  description: string;
-}
 
 @Component({
   selector: 'app-login',
   standalone: true,
-  imports: [CommonModule, ReactiveFormsModule],
+  imports: [CommonModule, ReactiveFormsModule, RouterLink],
   template: `
     <div class="container py-5">
       <div class="row justify-content-center">
@@ -23,7 +16,7 @@ interface DemoAccount {
             <div class="card-body p-4">
               <h1 class="h4 fw-bold mb-1">EventBridge Lab</h1>
               <p class="text-muted small mb-4">
-                Sessão segura via cookie <code>HttpOnly</code>, rotação de refresh token e proteção CSRF.
+                Autenticação com cookie <code>HttpOnly</code>, rotação de refresh token, lockout e CSRF.
               </p>
 
               @if (errorMessage()) {
@@ -56,32 +49,19 @@ interface DemoAccount {
                     autocomplete="current-password"
                     [class.is-invalid]="form.controls.password.touched && form.controls.password.invalid"
                   />
-                  <div class="invalid-feedback">Informe a senha (mínimo 6 caracteres).</div>
+                  <div class="invalid-feedback">Informe a senha.</div>
                 </div>
 
-                <button
-                  type="submit"
-                  class="btn btn-primary w-100"
-                  [disabled]="loading()"
-                >
+                <button type="submit" class="btn btn-primary w-100" [disabled]="loading()">
                   {{ loading() ? 'Autenticando...' : 'Entrar' }}
                 </button>
               </form>
 
               <hr class="my-4" />
 
-              <p class="small text-muted fw-semibold mb-2">Contas de laboratório (RBAC + ABAC):</p>
-              <div class="d-grid gap-2">
-                @for (acc of demoAccounts; track acc.username) {
-                  <button
-                    type="button"
-                    class="btn btn-outline-secondary btn-sm text-start card-demo"
-                    (click)="fillDemo(acc)"
-                  >
-                    <div class="fw-semibold">{{ acc.label }} (<code>{{ acc.username }}</code>)</div>
-                    <div class="small text-muted">{{ acc.description }}</div>
-                  </button>
-                }
+              <div class="d-flex justify-content-between align-items-center small">
+                <span class="text-muted">Novo por aqui?</span>
+                <a routerLink="/register" class="fw-semibold text-decoration-none">Criar conta (LGPD)</a>
               </div>
             </div>
           </div>
@@ -98,27 +78,6 @@ export class LoginComponent implements OnInit {
   readonly loading = signal(false);
   readonly errorMessage = signal<string | null>(null);
 
-  readonly demoAccounts: DemoAccount[] = [
-    {
-      label: 'Administrador',
-      username: 'admin',
-      password: 'Admin@123',
-      description: 'Acesso total: pedidos, outbox, auditoria (.NET) e anonimização LGPD.'
-    },
-    {
-      label: 'Operador (ABAC)',
-      username: 'operator',
-      password: 'Operator@123',
-      description: 'Restrito ao cliente cust-operator-01; sem acesso à auditoria/outbox.'
-    },
-    {
-      label: 'Auditor',
-      username: 'auditor',
-      password: 'Auditor@123',
-      description: 'Somente leitura de pedidos, outbox e logs de auditoria/DLQ.'
-    }
-  ];
-
   readonly form = this.fb.nonNullable.group({
     username: ['', [Validators.required, Validators.minLength(3)]],
     password: ['', [Validators.required, Validators.minLength(6)]]
@@ -126,11 +85,6 @@ export class LoginComponent implements OnInit {
 
   ngOnInit(): void {
     this.authService.initCsrf().subscribe({ error: () => void 0 });
-  }
-
-  fillDemo(acc: DemoAccount): void {
-    this.form.patchValue({ username: acc.username, password: acc.password });
-    this.errorMessage.set(null);
   }
 
   submit(): void {
@@ -145,7 +99,7 @@ export class LoginComponent implements OnInit {
     this.authService.login(this.form.getRawValue()).subscribe({
       next: () => {
         this.loading.set(false);
-        this.router.navigate(['/dashboard']);
+        this.router.navigate(['/orders']);
       },
       error: (err) => {
         this.loading.set(false);

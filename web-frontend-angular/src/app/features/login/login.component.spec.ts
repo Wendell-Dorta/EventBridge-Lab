@@ -36,19 +36,19 @@ describe('LoginComponent', () => {
     expect(authServiceSpy.login).not.toHaveBeenCalled();
   });
 
-  it('should fill demo account credentials and navigate to /dashboard on successful login', () => {
+  it('should navigate to /orders on successful login', () => {
     authServiceSpy.login.and.returnValue(
       of({ username: 'admin', roles: ['ADMIN'], customerScope: '*' })
     );
 
-    component.fillDemo(component.demoAccounts[0]);
+    component.form.setValue({ username: 'admin', password: 'Strong@Password1' });
     component.submit();
 
     expect(authServiceSpy.login).toHaveBeenCalledWith({
       username: 'admin',
-      password: 'Admin@123'
+      password: 'Strong@Password1'
     });
-    expect(router.navigate).toHaveBeenCalledWith(['/dashboard']);
+    expect(router.navigate).toHaveBeenCalledWith(['/orders']);
   });
 
   it('should show error banner when login fails', () => {

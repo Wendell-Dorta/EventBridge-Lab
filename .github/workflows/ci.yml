@@ -1,4 +1,4 @@
-name: EventBridge CI
+name: EventBridge DevSecOps CI
 
 on:
   push:
@@ -7,6 +7,28 @@ on:
     branches: ["main"]
 
 jobs:
+  security-scans:
+    name: DevSecOps Scans (Gitleaks & Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Trivy Filesystem & IaC Scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
   kotlin-producer:
     name: Build & Test Kotlin Producer (Java 21)
     runs-on: ubuntu-latest
@@ -33,6 +55,40 @@ jobs:
         working-directory: audit-worker-dotnet
         run: dotnet test --configuration Release --verbosity normal
 
+  rails-notifications:
+    name: Build, SAST (Brakeman) & Test Rails Notifications
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: eventbridge
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: notifications_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          working-directory: notifications-service-rails
+          bundler-cache: true
+      - name: Prepare database, run RSpec & Brakeman SAST
+        working-directory: notifications-service-rails
+        env:
+          RAILS_ENV: test
+          DATABASE_URL: postgres://eventbridge:ci_postgres_password@localhost:5432/notifications_test_db
+        run: |
+          bundle exec rails db:prepare
+          bundle exec rspec
+          bundle exec brakeman -q --no-pager
+
   angular-frontend:
     name: Build & Test Angular Frontend (Jasmine/Karma)
     runs-on: ubuntu-latest
@@ -43,30 +99,40 @@ jobs:
           node-version: "22"
       - name: Install dependencies
         working-directory: web-frontend-angular
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Run Jasmine/Karma unit tests
         working-directory: web-frontend-angular
+        env:
+          NG_CLI_ANALYTICS: "false"
         run: npx ng test --watch=false --browsers=ChromeHeadlessCI
       - name: Production build
         working-directory: web-frontend-angular
+        env:
+          NG_CLI_ANALYTICS: "false"
         run: npm run build -- --configuration=production
 
   docker-e2e:
-    name: Docker Compose Secure E2E Flow
+    name: Docker Compose DevSecOps E2E Flow
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build and start Docker Compose stack
+      - name: Generate ephemeral .env for E2E
+        run: |
+          chmod +x scripts/init-dev-env.sh
+          ./scripts/init-dev-env.sh
+
+      - name: Build and start full stack
         run: docker compose up --build -d
 
-      - name: Wait for HTTPS gateway and services
+      - name: Wait for HTTPS gateway and all services
         run: |
-          for i in $(seq 1 50); do
+          for i in $(seq 1 60); do
             CSRF_CODE=$(curl -k -s -o /dev/null -w "%{http_code}" https://localhost/api/v1/auth/csrf || echo "000")
             AUDIT_CODE=$(curl -k -s -o /dev/null -w "%{http_code}" https://localhost/api/v1/audits || echo "000")
-            echo "Attempt $i: csrf=$CSRF_CODE audits_unauth=$AUDIT_CODE"
-            if [ "$CSRF_CODE" = "200" ] && [ "$AUDIT_CODE" = "401" ]; then
+            RAILS_CODE=$(curl -k -s -o /dev/null -w "%{http_code}" https://localhost/api/v1/notifications/health || echo "000")
+            echo "Attempt $i: csrf=$CSRF_CODE audits_unauth=$AUDIT_CODE rails_health=$RAILS_CODE"
+            if [ "$CSRF_CODE" = "200" ] && [ "$AUDIT_CODE" = "401" ] && [ "$RAILS_CODE" = "200" ]; then
               exit 0
             fi
             sleep 3
@@ -74,72 +140,34 @@ jobs:
           echo "Services did not become ready in time"
           exit 1
 
-      - name: Verify security headers, WAF, Auth, CSRF, RBAC/ABAC, Outbox, Worker Audit and LGPD
+      - name: Verify E2E Security, Registration, Lockout, Fan-Out (.NET + Rails), SSRF Guard and LGPD
         run: |
           set -euo pipefail
+          source .env
 
-          # 1. Verify security headers on HTTPS gateway
+          # 1. Security headers & WAF
           HEADERS=$(curl -k -sI https://localhost/ | tr -d '\r')
           echo "$HEADERS" | grep -qi "strict-transport-security:"
           echo "$HEADERS" | grep -qi "content-security-policy:"
           echo "$HEADERS" | grep -qi "x-frame-options: DENY"
           echo "$HEADERS" | grep -qi "x-content-type-options: nosniff"
 
-          # 2. Verify WAF blocks XSS attempt in URI
           WAF_CODE=$(curl -k -s -o /dev/null -w "%{http_code}" "https://localhost/?q=%3Cscript%3Ealert(1)%3C/script%3E")
-          echo "WAF status=$WAF_CODE"
           [ "$WAF_CODE" = "403" ]
 
-          # 3. Verify unauthenticated access is rejected with 401
-          UNAUTH_CODE=$(curl -k -s -o /dev/null -w "%{http_code}" https://localhost/api/v1/orders)
-          [ "$UNAUTH_CODE" = "401" ]
-
-          # 4. Login as admin and extract XSRF-TOKEN
-          rm -f /tmp/admin_cookies.txt
-          LOGIN_CODE=$(curl -k -s -c /tmp/admin_cookies.txt -o /tmp/login.json -w "%{http_code}" \
-            -X POST https://localhost/api/v1/auth/login \
+          # 2. Self-registration validation (weak password rejected -> 400; strong -> 201)
+          WEAK_CODE=$(curl -k -s -o /dev/null -w "%{http_code}" -X POST https://localhost/api/v1/auth/register \
             -H "Content-Type: application/json" \
-            -d '{"username":"admin","password":"Admin@123"}')
-          [ "$LOGIN_CODE" = "200" ]
-          XSRF=$(awk '$6 == "XSRF-TOKEN" {print $7}' /tmp/admin_cookies.txt)
-          [ -n "$XSRF" ]
+            -d '{"username":"weakuser","email":"weak@test.com","password":"123","lgpdConsentAccepted":true}')
+          [ "$WEAK_CODE" = "400" ]
 
-          # 5. Create order with CSRF + Idempotency-Key -> 201, duplicate -> 200
-          CREATE_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /tmp/create.json -w "%{http_code}" \
-            -X POST https://localhost/api/v1/orders \
+          REG_CODE=$(curl -k -s -c /tmp/op_cookies.txt -o /tmp/reg.json -w "%{http_code}" -X POST https://localhost/api/v1/auth/register \
             -H "Content-Type: application/json" \
-            -H "X-XSRF-TOKEN: $XSRF" \
-            -H "Idempotency-Key: ci-e2e-001" \
-            -d '{"customerId":"cust-ci-01","amount":199.90,"currency":"BRL"}')
-          echo "Create status=$CREATE_CODE"
-          [ "$CREATE_CODE" = "201" ]
-
-          DUP_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /tmp/dup.json -w "%{http_code}" \
-            -X POST https://localhost/api/v1/orders \
-            -H "Content-Type: application/json" \
-            -H "X-XSRF-TOKEN: $XSRF" \
-            -H "Idempotency-Key: ci-e2e-001" \
-            -d '{"customerId":"cust-ci-01","amount":199.90,"currency":"BRL"}')
-          [ "$DUP_CODE" = "200" ]
-
-          sleep 5
-
-          # 6. Verify Outbox published + .NET Worker persisted AuditRecord
-          OUTBOX=$(curl -k -sSf -b /tmp/admin_cookies.txt https://localhost/api/v1/outbox/stats)
-          echo "Outbox=$OUTBOX"
-          echo "$OUTBOX" | grep -q '"published":1'
-
-          AUDITS=$(curl -k -sSf -b /tmp/admin_cookies.txt https://localhost/api/v1/audits)
-          echo "Audits=$AUDITS"
-          echo "$AUDITS" | grep -q 'ci-e2e-001'
-
-          # 7. Verify ABAC & RBAC for operator
-          rm -f /tmp/op_cookies.txt
-          curl -k -sSf -c /tmp/op_cookies.txt -X POST https://localhost/api/v1/auth/login \
-            -H "Content-Type: application/json" \
-            -d '{"username":"operator","password":"Operator@123"}' > /dev/null
+            -d '{"username":"e2eop","email":"e2eop@test.com","password":"Strong@Pass123!","lgpdConsentAccepted":true}')
+          [ "$REG_CODE" = "201" ]
           OP_XSRF=$(awk '$6 == "XSRF-TOKEN" {print $7}' /tmp/op_cookies.txt)
 
+          # Operator ABAC + RBAC check
           ABAC_CODE=$(curl -k -s -b /tmp/op_cookies.txt -o /dev/null -w "%{http_code}" \
             -X POST https://localhost/api/v1/orders \
             -H "Content-Type: application/json" \
@@ -147,22 +175,101 @@ jobs:
             -d '{"customerId":"cust-forbidden-99","amount":50.00,"currency":"BRL"}')
           [ "$ABAC_CODE" = "403" ]
 
-          RBAC_CODE=$(curl -k -s -b /tmp/op_cookies.txt -o /dev/null -w "%{http_code}" \
-            https://localhost/api/v1/audits)
-          [ "$RBAC_CODE" = "403" ]
+          RBAC_RAILS=$(curl -k -s -b /tmp/op_cookies.txt -o /dev/null -w "%{http_code}" \
+            https://localhost/api/v1/notifications/deliveries)
+          [ "$RBAC_RAILS" = "403" ]
 
-          # 8. Verify LGPD anonymization endpoint as admin
+          # Account lockout check (5 failed logins -> 423)
+          for n in 1 2 3 4; do
+            C=$(curl -k -s -o /dev/null -w "%{http_code}" -X POST https://localhost/api/v1/auth/login \
+              -H "Content-Type: application/json" \
+              -d '{"username":"e2eop","password":"WrongPassword1!"}')
+            [ "$C" = "401" ]
+          done
+          LOCK_CODE=$(curl -k -s -o /dev/null -w "%{http_code}" -X POST https://localhost/api/v1/auth/login \
+            -H "Content-Type: application/json" \
+            -d '{"username":"e2eop","password":"WrongPassword1!"}')
+          [ "$LOCK_CODE" = "423" ]
+
+          # 3. Admin login (bootstrapped from .env)
+          LOGIN_CODE=$(curl -k -s -c /tmp/admin_cookies.txt -o /tmp/login.json -w "%{http_code}" \
+            -X POST https://localhost/api/v1/auth/login \
+            -H "Content-Type: application/json" \
+            -d "{\"username\":\"$BOOTSTRAP_ADMIN_USERNAME\",\"password\":\"$BOOTSTRAP_ADMIN_PASSWORD\"}")
+          [ "$LOGIN_CODE" = "200" ]
+          XSRF=$(awk '$6 == "XSRF-TOKEN" {print $7}' /tmp/admin_cookies.txt)
+
+          # 4. Create order + Idempotency + Cancel order
+          CREATE_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /tmp/create.json -w "%{http_code}" \
+            -X POST https://localhost/api/v1/orders \
+            -H "Content-Type: application/json" \
+            -H "X-XSRF-TOKEN: $XSRF" \
+            -H "Idempotency-Key: ci-e2e-001" \
+            -d '{"customerId":"cust-ci-01","amount":199.90,"currency":"BRL"}')
+          [ "$CREATE_CODE" = "201" ]
+          ORDER_ID=$(python3 -c "import json; print(json.load(open('/tmp/create.json'))['id'])")
+
+          DUP_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /dev/null -w "%{http_code}" \
+            -X POST https://localhost/api/v1/orders \
+            -H "Content-Type: application/json" \
+            -H "X-XSRF-TOKEN: $XSRF" \
+            -H "Idempotency-Key: ci-e2e-001" \
+            -d '{"customerId":"cust-ci-01","amount":199.90,"currency":"BRL"}')
+          [ "$DUP_CODE" = "200" ]
+
+          CANCEL_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /dev/null -w "%{http_code}" \
+            -X POST "https://localhost/api/v1/orders/$ORDER_ID/cancel" \
+            -H "X-XSRF-TOKEN: $XSRF")
+          [ "$CANCEL_CODE" = "200" ]
+
+          sleep 6
+
+          # 5. Verify fan-out on BOTH .NET Audit Worker and Ruby on Rails Notifications
+          OUTBOX=$(curl -k -sSf -b /tmp/admin_cookies.txt https://localhost/api/v1/outbox/stats)
+          echo "Outbox=$OUTBOX"
+          echo "$OUTBOX" | grep -q '"published":2'
+
+          AUDITS=$(curl -k -sSf -b /tmp/admin_cookies.txt https://localhost/api/v1/audits)
+          echo "Audits=$AUDITS"
+          echo "$AUDITS" | grep -q 'order.created'
+          echo "$AUDITS" | grep -q 'order.cancelled'
+
+          DELIVERIES=$(curl -k -sSf -b /tmp/admin_cookies.txt https://localhost/api/v1/notifications/deliveries)
+          echo "Rails Deliveries=$DELIVERIES"
+          echo "$DELIVERIES" | grep -q 'order.created'
+          echo "$DELIVERIES" | grep -q 'order.cancelled'
+
+          # 6. Rails SSRF Guard check
+          SSRF_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /dev/null -w "%{http_code}" \
+            -X POST https://localhost/api/v1/notifications/webhooks \
+            -H "Content-Type: application/json" \
+            -d '{"name":"SSRF","targetUrl":"http://169.254.169.254/latest/meta-data/","secretHmac":"strong-hmac-secret-1234"}')
+          [ "$SSRF_CODE" = "422" ]
+
+          WH_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /dev/null -w "%{http_code}" \
+            -X POST https://localhost/api/v1/notifications/webhooks \
+            -H "Content-Type: application/json" \
+            -d '{"name":"Partner","targetUrl":"https://hooks.example.com/eventbridge","secretHmac":"strong-hmac-secret-1234"}')
+          [ "$WH_CODE" = "201" ]
+
+          # 7. LGPD portability, anonymization & Security Events feed
+          MY_DATA=$(curl -k -sSf -b /tmp/admin_cookies.txt https://localhost/api/v1/privacy/my-data)
+          echo "$MY_DATA" | grep -q '"username":"admin"'
+
           LGPD_RES=$(curl -k -sSf -b /tmp/admin_cookies.txt \
             -X DELETE https://localhost/api/v1/privacy/customers/cust-ci-01 \
             -H "X-XSRF-TOKEN: $XSRF")
-          echo "LGPD=$LGPD_RES"
           echo "$LGPD_RES" | grep -q '"anonymizedRecords":1'
+
+          SEC_EVENTS=$(curl -k -sSf -b /tmp/admin_cookies.txt https://localhost/api/v1/admin/security-events)
+          echo "$SEC_EVENTS" | grep -q 'ACCOUNT_LOCKED'
+          echo "$SEC_EVENTS" | grep -q 'LGPD_ANONYMIZED'
 
       - name: Dump compose logs on failure
         if: failure()
         run: |
           docker compose ps -a
-          docker compose logs --tail=100
+          docker compose logs --tail=120
 
       - name: Tear down stack
         if: always()

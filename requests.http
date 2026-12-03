@@ -1,61 +1,75 @@
 @baseUrl = https://localhost
-@idempotencyKey = pedido-teste-001
+@idempotencyKey = pedido-prod-001
 
 ### 1. Inicializar cookie CSRF (XSRF-TOKEN)
 GET {{baseUrl}}/api/v1/auth/csrf
 
-### 2. Login como ADMIN (emite cookies HttpOnly eb_access_token e eb_refresh_token)
+### 2. Auto-cadastro de operador (política de senha forte + LGPD)
+POST {{baseUrl}}/api/v1/auth/register
+Content-Type: application/json
+
+{
+  "username": "wendell.op",
+  "email": "wendell.op@example.com",
+  "password": "Strong@Password123",
+  "lgpdConsentAccepted": true
+}
+
+### 3. Login como ADMIN (use a senha gerada no .env pelo scripts/init-dev-env.*)
 POST {{baseUrl}}/api/v1/auth/login
 Content-Type: application/json
 
 {
   "username": "admin",
-  "password": "Admin@123"
+  "password": "REPLACE_WITH_BOOTSTRAP_ADMIN_PASSWORD"
 }
 
-### 3. Consultar perfil autenticado
-GET {{baseUrl}}/api/v1/auth/me
-
-### 4. Criar pedido (requer cookie de sessão + header X-XSRF-TOKEN em clientes não-browser)
+### 4. Criar pedido (requer cookie de sessão + X-XSRF-TOKEN)
 # @name createOrder
 POST {{baseUrl}}/api/v1/orders
 Content-Type: application/json
 Idempotency-Key: {{idempotencyKey}}
 
 {
-  "customerId": "cliente-wendell-01",
+  "customerId": "cust-prod-01",
   "amount": 249.90,
   "currency": "BRL"
 }
 
-### 5. Reenviar pedido com mesma Idempotency-Key (esperado: 200 OK)
-POST {{baseUrl}}/api/v1/orders
-Content-Type: application/json
-Idempotency-Key: {{idempotencyKey}}
+### 5. Listar pedidos paginados com filtro
+GET {{baseUrl}}/api/v1/orders?page=0&size=10&status=CREATED
 
-{
-  "customerId": "cliente-wendell-01",
-  "amount": 249.90,
-  "currency": "BRL"
-}
+### 6. Cancelar pedido (publica order.cancelled para .NET e Rails)
+POST {{baseUrl}}/api/v1/orders/{{createOrder.response.body.id}}/cancel
 
-### 6. Listar pedidos
-GET {{baseUrl}}/api/v1/orders
-
-### 7. Consultar Outbox stats (ADMIN ou AUDITOR)
+### 7. Consultar Outbox stats e eventos com falha
 GET {{baseUrl}}/api/v1/outbox/stats
 
-### 8. Consultar auditoria consumida pelo worker .NET 8 (ADMIN ou AUDITOR)
-GET {{baseUrl}}/api/v1/audits
+### 8. Consultar auditoria paginada no worker .NET 8
+GET {{baseUrl}}/api/v1/audits?page=1&pageSize=15
 
-### 9. Consultar Dead Letter Queue (ADMIN ou AUDITOR)
-GET {{baseUrl}}/api/v1/audits/dead-letters
+### 9. Cadastrar Webhook no serviço Ruby on Rails (anti-SSRF + HMAC)
+POST {{baseUrl}}/api/v1/notifications/webhooks
+Content-Type: application/json
 
-### 10. Anonimização LGPD (somente ADMIN)
-DELETE {{baseUrl}}/api/v1/privacy/customers/cliente-wendell-01
+{
+  "name": "Partner Webhook",
+  "targetUrl": "https://hooks.example.com/eventbridge",
+  "secretHmac": "strong-hmac-secret-key-1234",
+  "subscribedEvents": "order.created,order.cancelled"
+}
 
-### 11. Rotacionar Refresh Token
-POST {{baseUrl}}/api/v1/auth/refresh
+### 10. Consultar entregas de notificações no Rails
+GET {{baseUrl}}/api/v1/notifications/deliveries?page=1&pageSize=15
 
-### 12. Logout (revoga refresh token e limpa cookies)
-POST {{baseUrl}}/api/v1/auth/logout
+### 11. Admin: listar usuários e eventos de auditoria de segurança
+GET {{baseUrl}}/api/v1/admin/users
+
+### 12. Admin: eventos de auditoria de segurança
+GET {{baseUrl}}/api/v1/admin/security-events
+
+### 13. LGPD: portabilidade dos dados do usuário logado
+GET {{baseUrl}}/api/v1/privacy/my-data
+
+### 14. LGPD: anonimizar pedidos de um customer (ADMIN)
+DELETE {{baseUrl}}/api/v1/privacy/customers/cust-prod-01

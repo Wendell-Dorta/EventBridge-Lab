@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import com.wendelldorta.eventbridge.domain.Order
+import com.wendelldorta.eventbridge.domain.OrderStatus
 import com.wendelldorta.eventbridge.domain.OutboxEvent
 import com.wendelldorta.eventbridge.domain.OutboxStatus
 import com.wendelldorta.eventbridge.dto.CreateOrderRequest
@@ -24,11 +25,13 @@ import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.springframework.security.access.AccessDeniedException
 import java.math.BigDecimal
+import java.util.Optional
 
 class OrderServiceTest {
 
     private val orderRepository: OrderRepository = mock()
     private val outboxEventRepository: OutboxEventRepository = mock()
+    private val securityAuditService: SecurityAuditService = mock()
     private val objectMapper = ObjectMapper()
         .registerKotlinModule()
         .registerModule(JavaTimeModule())
@@ -41,6 +44,7 @@ class OrderServiceTest {
         orderRepository = orderRepository,
         outboxEventRepository = outboxEventRepository,
         objectMapper = objectMapper,
+        securityAuditService = securityAuditService,
         meterRegistry = meterRegistry
     )
 
@@ -109,5 +113,25 @@ class OrderServiceTest {
             orderService.createOrder(request, "idem-abac", operatorPrincipal)
         }
         verify(orderRepository, never()).save(any())
+    }
+
+    @Test
+    fun `should cancel order and emit order cancelled outbox event`() {
+        val order = Order(
+            customerId = "cust-operator-01",
+            amount = BigDecimal("120.00"),
+            currency = "BRL",
+            idempotencyKey = "idem-cancel"
+        )
+        whenever(orderRepository.findById(order.id)).thenReturn(Optional.of(order))
+        whenever(orderRepository.save(any<Order>())).thenAnswer { it.arguments[0] as Order }
+        whenever(outboxEventRepository.save(any<OutboxEvent>())).thenAnswer { it.arguments[0] as OutboxEvent }
+
+        val updated = orderService.cancelOrder(order.id, operatorPrincipal)
+
+        assertEquals(OrderStatus.CANCELLED, updated.status)
+        val outboxCaptor = argumentCaptor<OutboxEvent>()
+        verify(outboxEventRepository).save(outboxCaptor.capture())
+        assertEquals("order.cancelled", outboxCaptor.firstValue.eventType)
     }
 }

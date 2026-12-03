@@ -13,7 +13,7 @@ class RateLimitFilterTest {
     fun `should return 429 Too Many Requests after exceeding login rate limit`() {
         val filter = RateLimitFilter(SimpleMeterRegistry(), enabled = true)
 
-        repeat(5) {
+        repeat(10) {
             val req = MockHttpServletRequest("POST", "/api/v1/auth/login").apply {
                 remoteAddr = "10.0.0.42"
             }

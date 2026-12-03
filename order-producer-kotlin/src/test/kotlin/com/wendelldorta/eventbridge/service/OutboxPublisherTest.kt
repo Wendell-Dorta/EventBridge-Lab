@@ -18,6 +18,7 @@ import org.mockito.kotlin.whenever
 import org.springframework.amqp.AmqpException
 import org.springframework.amqp.core.Message
 import org.springframework.amqp.rabbit.core.RabbitTemplate
+import java.util.Optional
 import java.util.UUID
 
 class OutboxPublisherTest {
@@ -33,15 +34,15 @@ class OutboxPublisherTest {
         objectMapper = objectMapper,
         meterRegistry = meterRegistry,
         exchangeName = "eventbridge.orders.exchange",
-        routingKey = "order.created",
+        defaultRoutingKey = "order.created",
         maxRetries = 3
     )
 
     @Test
-    fun `should publish pending event to RabbitMQ and mark status as PUBLISHED`() {
+    fun `should publish pending event to RabbitMQ using eventType as routing key and mark PUBLISHED`() {
         val event = OutboxEvent(
             aggregateId = UUID.randomUUID(),
-            eventType = "order.created",
+            eventType = "order.cancelled",
             payload = """{"eventId":"${UUID.randomUUID()}","traceId":"trace-abc"}"""
         )
         whenever(outboxEventRepository.findTop50ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING))
@@ -50,7 +51,7 @@ class OutboxPublisherTest {
 
         publisher.publishPendingEvents()
 
-        verify(rabbitTemplate).send(eq("eventbridge.orders.exchange"), eq("order.created"), any<Message>())
+        verify(rabbitTemplate).send(eq("eventbridge.orders.exchange"), eq("order.cancelled"), any<Message>())
         assertEquals(OutboxStatus.PUBLISHED, event.status)
         assertNotNull(event.publishedAt)
         assertNull(event.lastError)
@@ -75,5 +76,25 @@ class OutboxPublisherTest {
         assertEquals(3, event.retryCount)
         assertEquals(OutboxStatus.FAILED, event.status)
         assertEquals("Broker unreachable", event.lastError)
+    }
+
+    @Test
+    fun `should reset failed outbox event back to PENDING on retry`() {
+        val event = OutboxEvent(
+            aggregateId = UUID.randomUUID(),
+            eventType = "order.created",
+            payload = "{}",
+            status = OutboxStatus.FAILED,
+            retryCount = 5,
+            lastError = "Timeout"
+        )
+        whenever(outboxEventRepository.findById(event.id)).thenReturn(Optional.of(event))
+        whenever(outboxEventRepository.save(any<OutboxEvent>())).thenAnswer { it.arguments[0] as OutboxEvent }
+
+        val res = publisher.retryEvent(event.id)
+
+        assertEquals(OutboxStatus.PENDING, res.status)
+        assertEquals(0, res.retryCount)
+        assertNull(res.lastError)
     }
 }

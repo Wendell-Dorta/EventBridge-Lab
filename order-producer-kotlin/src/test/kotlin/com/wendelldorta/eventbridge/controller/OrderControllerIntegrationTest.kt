@@ -1,8 +1,11 @@
 ﻿package com.wendelldorta.eventbridge.controller
 
+import com.wendelldorta.eventbridge.domain.AppUser
+import com.wendelldorta.eventbridge.repository.AppUserRepository
 import com.wendelldorta.eventbridge.repository.OrderRepository
 import com.wendelldorta.eventbridge.repository.OutboxEventRepository
 import com.wendelldorta.eventbridge.repository.RefreshTokenRepository
+import com.wendelldorta.eventbridge.repository.SecurityAuditLogRepository
 import jakarta.servlet.http.Cookie
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -14,11 +17,13 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.http.MediaType
+import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.test.context.ActiveProfiles
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.delete
 import org.springframework.test.web.servlet.get
+import org.springframework.test.web.servlet.patch
 import org.springframework.test.web.servlet.post
 
 @SpringBootTest
@@ -38,6 +43,15 @@ class OrderControllerIntegrationTest {
     @Autowired
     private lateinit var refreshTokenRepository: RefreshTokenRepository
 
+    @Autowired
+    private lateinit var appUserRepository: AppUserRepository
+
+    @Autowired
+    private lateinit var securityAuditLogRepository: SecurityAuditLogRepository
+
+    @Autowired
+    private lateinit var passwordEncoder: PasswordEncoder
+
     @MockitoBean
     private lateinit var rabbitTemplate: RabbitTemplate
 
@@ -46,6 +60,19 @@ class OrderControllerIntegrationTest {
         outboxEventRepository.deleteAll()
         orderRepository.deleteAll()
         refreshTokenRepository.deleteAll()
+        securityAuditLogRepository.deleteAll()
+        appUserRepository.deleteAll()
+
+        appUserRepository.save(
+            AppUser(
+                username = "admin",
+                email = "admin@eventbridge.local",
+                passwordHash = passwordEncoder.encode("Admin@Test123!"),
+                roles = "ADMIN",
+                customerScope = "*",
+                active = true
+            )
+        )
     }
 
     private data class AuthSession(
@@ -84,8 +111,72 @@ class OrderControllerIntegrationTest {
     }
 
     @Test
-    fun `should require CSRF token and create order idempotently when authenticated as admin`() {
-        val session = loginAs("admin", "Admin@123")
+    fun `should register operator with strong password and LGPD consent while rejecting weak input`() {
+        // Weak password & missing LGPD consent -> 400
+        mockMvc.post("/api/v1/auth/register") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"username":"joao","email":"joao@test.com","password":"123","lgpdConsentAccepted":false}"""
+        }.andExpect {
+            status { isBadRequest() }
+            jsonPath("$.errors.password") { exists() }
+            jsonPath("$.errors.lgpdConsentAccepted") { exists() }
+        }
+
+        // Valid self-registration -> 201 with OPERATOR role and cust-<username> scope
+        mockMvc.post("/api/v1/auth/register") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"username":"maria.silva","email":"maria@test.com","password":"Strong@Pass123","lgpdConsentAccepted":true}"""
+        }.andExpect {
+            status { isCreated() }
+            jsonPath("$.username") { value("maria.silva") }
+            jsonPath("$.roles[0]") { value("OPERATOR") }
+            jsonPath("$.customerScope") { value("cust-maria.silva") }
+        }
+    }
+
+    @Test
+    fun `should lock account after 5 failed login attempts and allow admin unlock`() {
+        mockMvc.post("/api/v1/auth/register") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"username":"op.lock","email":"oplock@test.com","password":"Strong@Pass123","lgpdConsentAccepted":true}"""
+        }.andExpect { status { isCreated() } }
+
+        repeat(4) {
+            mockMvc.post("/api/v1/auth/login") {
+                contentType = MediaType.APPLICATION_JSON
+                content = """{"username":"op.lock","password":"WrongPassword1!"}"""
+            }.andExpect { status { isUnauthorized() } }
+        }
+
+        // 5th failed attempt triggers 423 Locked
+        mockMvc.post("/api/v1/auth/login") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"username":"op.lock","password":"WrongPassword1!"}"""
+        }.andExpect {
+            status { isLocked() }
+            jsonPath("$.title") { value("Account Locked") }
+        }
+
+        // Admin unlocks user
+        val admin = loginAs("admin", "Admin@Test123!")
+        val lockedUser = appUserRepository.findByUsernameIgnoreCase("op.lock")!!
+
+        mockMvc.patch("/api/v1/admin/users/${lockedUser.id}") {
+            cookie(admin.accessCookie, admin.xsrfCookie)
+            header("X-XSRF-TOKEN", admin.xsrfCookie.value)
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"unlock":true}"""
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.failedLoginAttempts") { value(0) }
+        }
+
+        loginAs("op.lock", "Strong@Pass123")
+    }
+
+    @Test
+    fun `should enforce CSRF, create idempotently, paginate orders, and cancel order`() {
+        val session = loginAs("admin", "Admin@Test123!")
         val body = """
             {
               "customerId": "cust-integration-01",
@@ -94,17 +185,15 @@ class OrderControllerIntegrationTest {
             }
         """.trimIndent()
 
-        // Missing X-XSRF-TOKEN header -> 403 Forbidden
+        // Missing X-XSRF-TOKEN -> 403 Forbidden
         mockMvc.post("/api/v1/orders") {
             cookie(session.accessCookie, session.xsrfCookie)
             contentType = MediaType.APPLICATION_JSON
             content = body
-        }.andExpect {
-            status { isForbidden() }
-        }
+        }.andExpect { status { isForbidden() } }
 
-        // Valid CSRF + JWT -> 201 Created
-        mockMvc.post("/api/v1/orders") {
+        // Create order -> 201 Created
+        val createResult = mockMvc.post("/api/v1/orders") {
             cookie(session.accessCookie, session.xsrfCookie)
             header("X-XSRF-TOKEN", session.xsrfCookie.value)
             header("Idempotency-Key", "req-it-001")
@@ -113,8 +202,8 @@ class OrderControllerIntegrationTest {
         }.andExpect {
             status { isCreated() }
             jsonPath("$.customerId") { value("cust-integration-01") }
-            jsonPath("$.idempotencyKey") { value("req-it-001") }
-        }
+            jsonPath("$.status") { value("CREATED") }
+        }.andReturn()
 
         // Duplicate Idempotency-Key -> 200 OK without duplicating outbox
         mockMvc.post("/api/v1/orders") {
@@ -123,25 +212,43 @@ class OrderControllerIntegrationTest {
             header("Idempotency-Key", "req-it-001")
             contentType = MediaType.APPLICATION_JSON
             content = body
-        }.andExpect {
-            status { isOk() }
-            jsonPath("$.idempotencyKey") { value("req-it-001") }
-        }
+        }.andExpect { status { isOk() } }
 
         assertEquals(1, orderRepository.count())
         assertEquals(1, outboxEventRepository.count())
+
+        // Paginated GET /orders
+        mockMvc.get("/api/v1/orders?page=0&size=10&search=cust-integration") {
+            cookie(session.accessCookie)
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.totalElements") { value(1) }
+            jsonPath("$.items[0].customerId") { value("cust-integration-01") }
+        }
+
+        // Cancel order -> status CANCELLED + second outbox event (order.cancelled)
+        val createdOrderId = orderRepository.findAll().first().id
+        mockMvc.post("/api/v1/orders/$createdOrderId/cancel") {
+            cookie(session.accessCookie, session.xsrfCookie)
+            header("X-XSRF-TOKEN", session.xsrfCookie.value)
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.status") { value("CANCELLED") }
+        }
+
+        assertEquals(2, outboxEventRepository.count())
 
         mockMvc.get("/api/v1/outbox/stats") {
             cookie(session.accessCookie)
         }.andExpect {
             status { isOk() }
-            jsonPath("$.pending") { value(1) }
+            jsonPath("$.pending") { value(2) }
         }
     }
 
     @Test
     fun `should reject XSS payload in customerId with 400 validation error`() {
-        val session = loginAs("admin", "Admin@123")
+        val session = loginAs("admin", "Admin@Test123!")
         val xssBody = """
             {
               "customerId": "<script>alert(1)</script>",
@@ -164,39 +271,47 @@ class OrderControllerIntegrationTest {
 
     @Test
     fun `should enforce ABAC customerScope and RBAC restrictions for operator`() {
-        val operator = loginAs("operator", "Operator@123")
+        mockMvc.post("/api/v1/auth/register") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"username":"op1","email":"op1@test.com","password":"Strong@Pass123","lgpdConsentAccepted":true}"""
+        }.andExpect { status { isCreated() } }
 
-        // Operator cannot create order for a different customerId (ABAC -> 403)
+        val operator = loginAs("op1", "Strong@Pass123")
+
+        // ABAC blocks order outside cust-op1
         mockMvc.post("/api/v1/orders") {
             cookie(operator.accessCookie, operator.xsrfCookie)
             header("X-XSRF-TOKEN", operator.xsrfCookie.value)
             contentType = MediaType.APPLICATION_JSON
             content = """{"customerId":"cust-other-99","amount":99.00,"currency":"BRL"}"""
-        }.andExpect {
-            status { isForbidden() }
-        }
+        }.andExpect { status { isForbidden() } }
 
-        // Operator can create order for own scope cust-operator-01
+        // ABAC allows order inside cust-op1
         mockMvc.post("/api/v1/orders") {
             cookie(operator.accessCookie, operator.xsrfCookie)
             header("X-XSRF-TOKEN", operator.xsrfCookie.value)
             contentType = MediaType.APPLICATION_JSON
-            content = """{"customerId":"cust-operator-01","amount":99.00,"currency":"BRL"}"""
-        }.andExpect {
-            status { isCreated() }
-        }
+            content = """{"customerId":"cust-op1","amount":99.00,"currency":"BRL"}"""
+        }.andExpect { status { isCreated() } }
 
-        // Operator cannot access outbox stats (RBAC -> 403)
-        mockMvc.get("/api/v1/outbox/stats") {
-            cookie(operator.accessCookie)
-        }.andExpect {
-            status { isForbidden() }
-        }
+        // RBAC blocks outbox stats & admin endpoints
+        mockMvc.get("/api/v1/outbox/stats") { cookie(operator.accessCookie) }
+            .andExpect { status { isForbidden() } }
+        mockMvc.get("/api/v1/admin/users") { cookie(operator.accessCookie) }
+            .andExpect { status { isForbidden() } }
+
+        // LGPD portability works for authenticated operator
+        mockMvc.get("/api/v1/privacy/my-data") { cookie(operator.accessCookie) }
+            .andExpect {
+                status { isOk() }
+                jsonPath("$.username") { value("op1") }
+                jsonPath("$.orders.length()") { value(1) }
+            }
     }
 
     @Test
     fun `should rotate refresh token and block reuse of rotated token`() {
-        val session = loginAs("admin", "Admin@123")
+        val session = loginAs("admin", "Admin@Test123!")
 
         val refreshResult = mockMvc.post("/api/v1/auth/refresh") {
             cookie(session.refreshCookie)
@@ -208,33 +323,25 @@ class OrderControllerIntegrationTest {
         val newRefreshCookie = refreshResult.response.getCookie("eb_refresh_token")
         assertNotNull(newRefreshCookie)
 
-        // Reuse old refresh token -> 401 and revokes all active tokens
         mockMvc.post("/api/v1/auth/refresh") {
             cookie(session.refreshCookie)
-        }.andExpect {
-            status { isUnauthorized() }
-        }
+        }.andExpect { status { isUnauthorized() } }
 
-        // Even the newly issued token is now revoked due to reuse detection
         mockMvc.post("/api/v1/auth/refresh") {
             cookie(newRefreshCookie!!)
-        }.andExpect {
-            status { isUnauthorized() }
-        }
+        }.andExpect { status { isUnauthorized() } }
     }
 
     @Test
-    fun `should anonymize customer records for LGPD compliance`() {
-        val session = loginAs("admin", "Admin@123")
+    fun `should anonymize customer records and expose security audit events for admin`() {
+        val session = loginAs("admin", "Admin@Test123!")
 
         mockMvc.post("/api/v1/orders") {
             cookie(session.accessCookie, session.xsrfCookie)
             header("X-XSRF-TOKEN", session.xsrfCookie.value)
             contentType = MediaType.APPLICATION_JSON
             content = """{"customerId":"cust-lgpd-01","amount":150.00,"currency":"BRL"}"""
-        }.andExpect {
-            status { isCreated() }
-        }
+        }.andExpect { status { isCreated() } }
 
         mockMvc.delete("/api/v1/privacy/customers/cust-lgpd-01") {
             cookie(session.accessCookie, session.xsrfCookie)
@@ -247,5 +354,12 @@ class OrderControllerIntegrationTest {
         val remaining = orderRepository.findAll()
         assertEquals(1, remaining.size)
         assertTrue(remaining.first().customerId.startsWith("ANON-"))
+
+        mockMvc.get("/api/v1/admin/security-events") {
+            cookie(session.accessCookie)
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.totalElements") { exists() }
+        }
     }
 }

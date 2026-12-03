@@ -2,70 +2,83 @@
 
 [![CI](https://github.com/Wendell-Dorta/EventBridge-Lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Wendell-Dorta/EventBridge-Lab/actions/workflows/ci.yml)
 
-Projeto de estudo focado na integração assíncrona entre um front-end em **Angular + Bootstrap + TypeScript**, uma API em **Kotlin (Spring Boot 3)** e um worker em **C# (.NET 8)** trocando eventos pelo **RabbitMQ**, protegidos por um proxy reverso **Nginx (HTTPS/WAF)**.
+Aplicação orientada a eventos que integra quatro ecossistemas — **Angular 19 + Bootstrap 5**, **Kotlin (Spring Boot 3)**, **C# (.NET 8)** e **Ruby on Rails 7.2** — através do **RabbitMQ**, protegidos por um proxy reverso **Nginx (HTTPS/WAF)** e com práticas completas de **DevSecOps** e **LGPD**.
 
-A ideia central é resolver problemas reais de produção: evitar perda de eventos após o `COMMIT` no banco (*Transactional Outbox*), impedir processamento duplicado (idempotência no HTTP e no consumidor) e aplicar práticas completas de segurança web (JWT em cookie `HttpOnly`, rotação de refresh token, CSRF, CORS restritivo, RBAC + ABAC, CSP, Rate Limit e LGPD).
+O foco do projeto é resolver cenários reais de produção: evitar perda de eventos após o `COMMIT` (*Transactional Outbox*), impedir processamento duplicado (idempotência no HTTP e nos consumidores), suportar *fan-out* de eventos (`order.created` e `order.cancelled`) para múltiplos serviços independentes e aplicar defesa em profundidade.
 
 ## Arquitetura
 
 ```mermaid
 flowchart LR
-    Browser["Angular 19 + Bootstrap 5"] -->|"HTTPS + X-XSRF-TOKEN + Cookies HttpOnly"| Proxy["Nginx Reverse Proxy<br/>TLS + HSTS + CSP + WAF + Rate Limit"]
+    Browser["Angular 19 + Bootstrap 5"] -->|"HTTPS + X-XSRF-TOKEN + Cookies HttpOnly"| Proxy["Nginx Unprivileged Proxy<br/>TLS + HSTS + CSP + WAF + Rate Limit"]
 
-    Proxy -->|"/api/v1/orders, /auth, /privacy"| API["order-producer-kotlin<br/>(Spring Boot 3 + Spring Security)"]
+    Proxy -->|"/api/v1/orders, /auth, /admin, /privacy"| API["order-producer-kotlin<br/>(Spring Boot 3 + Spring Security)"]
     Proxy -->|"/api/v1/audits"| Worker["audit-worker-dotnet<br/>(.NET 8 + JWT Auth)"]
+    Proxy -->|"/api/v1/notifications"| Rails["notifications-service-rails<br/>(Rails 7.2 + SSRF Guard + HMAC)"]
     Proxy -->|"/"| Browser
 
-    API -->|"Mesma transação ACID"| OrdersDB[("PostgreSQL (orders_db)<br/>orders, outbox_events, refresh_tokens")]
-    API -->|"OutboxPublisher"| Rabbit["RabbitMQ<br/>TopicExchange + DLX/DLQ"]
-    Rabbit -->|"Consome + Retry (3x)"| Worker
-    Worker -->|"Idempotência por EventId"| AuditDB[("PostgreSQL (audit_db)<br/>audit_records, dead_letter_records")]
+    API -->|"Transação ACID"| OrdersDB[("PostgreSQL (orders_db)<br/>orders, outbox_events, users, refresh_tokens, security_audit_logs")]
+    API -->|"OutboxPublisher (order.created / order.cancelled)"| Rabbit["RabbitMQ<br/>TopicExchange (order.#) + DLX/DLQ"]
+    Rabbit -->|"Auditoria"| Worker
+    Rabbit -->|"Webhooks / Notificações"| RailsConsumer["notifications-consumer-rails<br/>(Bunny Worker)"]
+    Worker --> AuditDB[("PostgreSQL (audit_db)<br/>audit_records, dead_letter_records")]
+    RailsConsumer --> RailsDB[("PostgreSQL (notifications_db)<br/>webhook_endpoints, notification_deliveries")]
 ```
 
 ## Stack
 
 - **Front-end:** Angular 19 (Standalone), Bootstrap 5, TypeScript, Jasmine & Karma.
-- **Produtor:** Kotlin 1.9, Java 21, Spring Boot 3.4, Spring Security, JJWT, Spring Data JPA, Flyway, Spring AMQP, Micrometer.
-- **Consumidor:** C#, .NET 8, `BackgroundService`, JwtBearer Auth, EF Core 8 (Npgsql), `RabbitMQ.Client`, Serilog, `prometheus-net`.
-- **Gateway & Infra:** Nginx (TLS autoassinado dev, HSTS, CSP, WAF, Rate Limit), PostgreSQL 16, RabbitMQ 3.13, Prometheus, Grafana e Docker Compose.
+- **Produtor:** Kotlin 1.9, Java 21, Spring Boot 3.4, Spring Security, JJWT, Spring Data JPA, Flyway, Micrometer.
+- **Worker de Auditoria:** C#, .NET 8, `BackgroundService`, JwtBearer Auth, EF Core 8 (Npgsql), `RabbitMQ.Client`, Serilog, `prometheus-net`.
+- **Serviço de Notificações:** Ruby 3.3, Rails 7.2 (API-only), Bunny (RabbitMQ), Rack::Attack, JWT, RSpec e Brakeman (SAST).
+- **Gateway & DevSecOps:** Nginx Unprivileged (TLS, HSTS, CSP, WAF, Rate Limit), redes Docker segregadas (`edge`/`internal`), containers non-root, `no-new-privileges`, Gitleaks e Trivy no CI.
 
 ## Estrutura de pastas
 
 ```text
 EventBridge-Lab/
-├── .github/workflows/ci.yml     # CI: Kotlin, .NET 8, Angular (Jasmine/Karma) e Docker E2E
-├── docker-compose.yml
-├── web-frontend-angular/        # Interface Angular + Bootstrap + testes Jasmine/Karma
-├── order-producer-kotlin/       # API HTTP + Security + Transactional Outbox
-├── audit-worker-dotnet/         # Worker RabbitMQ + JWT Auth + Idempotência + DLQ
-├── infra/                       # Nginx (HTTPS/WAF), init Postgres, Prometheus e Grafana
-└── docs/                        # Arquitetura, segurança, ADRs e guia de revisão
+├── .github/workflows/ci.yml        # 6 jobs: Gitleaks/Trivy, Kotlin, .NET, Rails+Brakeman, Angular, Docker E2E
+├── .env.example                    # Template de variáveis (sem segredos reais no Git)
+├── scripts/                        # Geradores de .env com segredos aleatórios (ps1/sh)
+├── docker-compose.yml              # Stack completa com redes edge/internal
+├── web-frontend-angular/           # Painel Angular + Bootstrap + Jasmine/Karma
+├── order-producer-kotlin/          # API HTTP + Security + Users/Lockout + Outbox + Admin + LGPD
+├── audit-worker-dotnet/            # Worker RabbitMQ + Paginação + Reprocessamento DLQ
+├── notifications-service-rails/    # API Rails + Bunny Consumer + SSRF Guard + Webhooks HMAC
+├── infra/                          # Nginx (HTTPS/WAF), init Postgres, Prometheus e Grafana
+└── docs/                           # Arquitetura, segurança, ADRs e guia de revisão
 ```
 
 ## Como rodar
 
-### Com Docker Compose
+### 1. Gerar o `.env` local (segredos criptográficos)
+
+No Windows (PowerShell):
+```powershell
+.\scripts\init-dev-env.ps1
+```
+
+No Linux / macOS:
+```bash
+./scripts/init-dev-env.sh
+```
+
+O script gera o `.env` com senhas fortes para PostgreSQL, RabbitMQ, JWT, Rails e imprime a senha gerada para o usuário inicial `admin`.
+
+### 2. Subir os containers
 
 ```bash
 docker compose up --build -d
 ```
 
-Acesse **`https://localhost`** no navegador (aceite o alerta do certificado autoassinado de desenvolvimento local).
+Acesse **`https://localhost`** no navegador (aceite o alerta do certificado autoassinado de desenvolvimento local). Você também pode criar novas contas `OPERATOR` diretamente em `/register` (com política de senha forte e consentimento LGPD).
 
-Contas de laboratório disponíveis na tela de login para testar **RBAC + ABAC**:
-
-| Usuário | Senha | Perfil | Escopo |
-| :--- | :--- | :--- | :--- |
-| `admin` | `Admin@123` | `ADMIN` | Acesso total (pedidos, outbox, auditoria .NET e anonimização LGPD) |
-| `operator` | `Operator@123` | `OPERATOR` | Cria/lista pedidos apenas para `cust-operator-01` (ABAC) |
-| `auditor` | `Auditor@123` | `AUDITOR` | Somente leitura de pedidos, outbox e auditoria/DLQ |
-
-Outros serviços auxiliares locais:
-- **RabbitMQ Management:** `http://localhost:15672` (`guest` / `guest`)
+Serviços auxiliares locais (ligados apenas em `127.0.0.1`):
+- **RabbitMQ Management:** `http://localhost:15672`
 - **Prometheus:** `http://localhost:9090`
-- **Grafana:** `http://localhost:3000` (`admin` / `admin`)
+- **Grafana:** `http://localhost:3000`
 
-### Rodar os testes localmente
+### 3. Rodar os testes localmente
 
 Produtor Kotlin (`JUnit 5 + Spring Security Test + H2`):
 ```bash
@@ -79,17 +92,24 @@ cd audit-worker-dotnet
 dotnet test
 ```
 
+Serviço Rails (`RSpec + Brakeman` — requer PostgreSQL local ou Docker):
+```bash
+cd notifications-service-rails
+bundle exec rspec
+bundle exec brakeman -q --no-pager
+```
+
 Front-end Angular (`Jasmine + Karma`):
 ```bash
 cd web-frontend-angular
 npm ci
-npm test -- --watch=false --browsers=ChromeHeadlessCI
+npx ng test --watch=false --browsers=ChromeHeadlessCI
 ```
 
 ## Documentação
 
-- [Segurança e Privacidade (TLS, WAF, CSP, CSRF, Auth, RBAC/ABAC, LGPD)](./docs/security.md)
+- [Segurança e DevSecOps (TLS, WAF, CSP, CSRF, Auth, Lockout, RBAC/ABAC, SSRF, LGPD)](./docs/security.md)
 - [Detalhes de arquitetura e garantias de entrega](./docs/architecture.md)
 - [Guia de revisão técnica (perguntas e respostas)](./docs/interview-guide.md)
 - [ADR 001 - Transactional Outbox](./docs/adr/001-transactional-outbox.md)
-- [ADR 002 - Contrato JSON entre Kotlin e .NET](./docs/adr/002-polyglot-jvm-dotnet.md)
+- [ADR 002 - Contrato JSON entre Kotlin, .NET e Rails](./docs/adr/002-polyglot-jvm-dotnet.md)

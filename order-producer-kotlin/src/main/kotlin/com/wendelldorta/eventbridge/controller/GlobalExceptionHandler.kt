@@ -1,7 +1,10 @@
 package com.wendelldorta.eventbridge.controller
 
+import com.wendelldorta.eventbridge.service.AccountLockedException
+import com.wendelldorta.eventbridge.service.DuplicateUserException
 import com.wendelldorta.eventbridge.service.InvalidCredentialsException
 import com.wendelldorta.eventbridge.service.OrderNotFoundException
+import com.wendelldorta.eventbridge.service.OutboxEventNotFoundException
 import org.springframework.http.HttpStatus
 import org.springframework.http.ProblemDetail
 import org.springframework.security.access.AccessDeniedException
@@ -13,9 +16,9 @@ import java.net.URI
 @RestControllerAdvice
 class GlobalExceptionHandler {
 
-    @ExceptionHandler(OrderNotFoundException::class)
-    fun handleOrderNotFound(ex: OrderNotFoundException): ProblemDetail {
-        val problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.message ?: "Order not found")
+    @ExceptionHandler(OrderNotFoundException::class, OutboxEventNotFoundException::class)
+    fun handleNotFound(ex: RuntimeException): ProblemDetail {
+        val problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.message ?: "Resource not found")
         problem.title = "Resource Not Found"
         problem.type = URI.create("https://eventbridge.local/errors/not-found")
         return problem
@@ -26,6 +29,22 @@ class GlobalExceptionHandler {
         val problem = ProblemDetail.forStatusAndDetail(HttpStatus.UNAUTHORIZED, ex.message ?: "Invalid credentials")
         problem.title = "Unauthorized"
         problem.type = URI.create("https://eventbridge.local/errors/unauthorized")
+        return problem
+    }
+
+    @ExceptionHandler(AccountLockedException::class)
+    fun handleAccountLocked(ex: AccountLockedException): ProblemDetail {
+        val problem = ProblemDetail.forStatusAndDetail(HttpStatus.LOCKED, ex.message ?: "Account locked")
+        problem.title = "Account Locked"
+        problem.type = URI.create("https://eventbridge.local/errors/account-locked")
+        return problem
+    }
+
+    @ExceptionHandler(DuplicateUserException::class, IllegalStateException::class)
+    fun handleConflict(ex: RuntimeException): ProblemDetail {
+        val problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.message ?: "Conflict")
+        problem.title = "Conflict"
+        problem.type = URI.create("https://eventbridge.local/errors/conflict")
         return problem
     }
 

@@ -1,31 +1,38 @@
+networks:
+  edge:
+    driver: bridge
+  internal:
+    driver: bridge
+
 services:
   postgres:
     image: postgres:16-alpine
     container_name: eventbridge-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-eventbridge}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-eventbridge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: postgres
-    ports:
-      - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    networks:
+      - internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eventbridge} -d audit_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-eventbridge} -d notifications_db"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 12
 
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
     container_name: eventbridge-rabbitmq
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-eventbridge_mq}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:?Set RABBITMQ_PASS in .env}
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "127.0.0.1:15672:15672"
+    networks:
+      - internal
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -36,20 +43,28 @@ services:
     build:
       context: ./order-producer-kotlin
     container_name: eventbridge-producer-kotlin
+    security_opt:
+      - no-new-privileges:true
     environment:
       SERVER_PORT: 8080
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-prod}
       DB_URL: jdbc:postgresql://postgres:5432/orders_db
       DB_USERNAME: ${POSTGRES_USER:-eventbridge}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-eventbridge}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_PORT: 5672
-      RABBITMQ_USERNAME: ${RABBITMQ_USER:-guest}
-      RABBITMQ_PASSWORD: ${RABBITMQ_PASS:-guest}
-      JWT_SECRET: ${JWT_SECRET:-EventBridgeLabDevSecretKeyChangeInProd32Chars!}
+      RABBITMQ_USERNAME: ${RABBITMQ_USER:-eventbridge_mq}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASS:?Set RABBITMQ_PASS in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-https://localhost}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-admin@eventbridge.local}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?Set BOOTSTRAP_ADMIN_PASSWORD in .env}
     expose:
       - "8080"
+    networks:
+      - internal
     depends_on:
       postgres:
         condition: service_healthy
@@ -60,40 +75,101 @@ services:
     build:
       context: ./audit-worker-dotnet
     container_name: eventbridge-worker-dotnet
+    security_opt:
+      - no-new-privileges:true
     environment:
       ASPNETCORE_URLS: http://+:8081
-      ConnectionStrings__AuditDb: Host=postgres;Port=5432;Database=audit_db;Username=${POSTGRES_USER:-eventbridge};Password=${POSTGRES_PASSWORD:-eventbridge}
+      ConnectionStrings__AuditDb: Host=postgres;Port=5432;Database=audit_db;Username=${POSTGRES_USER:-eventbridge};Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       RabbitMq__HostName: rabbitmq
       RabbitMq__Port: 5672
-      RabbitMq__UserName: ${RABBITMQ_USER:-guest}
-      RabbitMq__Password: ${RABBITMQ_PASS:-guest}
-      Jwt__Secret: ${JWT_SECRET:-EventBridgeLabDevSecretKeyChangeInProd32Chars!}
+      RabbitMq__UserName: ${RABBITMQ_USER:-eventbridge_mq}
+      RabbitMq__Password: ${RABBITMQ_PASS:?Set RABBITMQ_PASS in .env}
+      Jwt__Secret: ${JWT_SECRET:?Set JWT_SECRET in .env}
       Jwt__Issuer: eventbridge-lab
     expose:
       - "8081"
+    networks:
+      - internal
     depends_on:
       postgres:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
 
+  notifications-service-rails:
+    build:
+      context: ./notifications-service-rails
+    container_name: eventbridge-notifications-rails
+    command: ["server"]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      RAILS_ENV: production
+      PORT: 3001
+      DATABASE_URL: postgres://${POSTGRES_USER:-eventbridge}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/notifications_db
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      SECRET_KEY_BASE: ${RAILS_SECRET_KEY_BASE:?Set RAILS_SECRET_KEY_BASE in .env}
+    expose:
+      - "3001"
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  notifications-consumer-rails:
+    build:
+      context: ./notifications-service-rails
+    container_name: eventbridge-notifications-consumer-rails
+    command: ["consumer"]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      RAILS_ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-eventbridge}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/notifications_db
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USERNAME: ${RABBITMQ_USER:-eventbridge_mq}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASS:?Set RABBITMQ_PASS in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      SECRET_KEY_BASE: ${RAILS_SECRET_KEY_BASE:?Set RAILS_SECRET_KEY_BASE in .env}
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      notifications-service-rails:
+        condition: service_started
+
   web-frontend-angular:
     build:
       context: ./web-frontend-angular
     container_name: eventbridge-web-angular
+    security_opt:
+      - no-new-privileges:true
     expose:
-      - "80"
+      - "8080"
+    networks:
+      - edge
 
   gateway-nginx:
     build:
       context: ./infra/nginx
     container_name: eventbridge-gateway-nginx
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "80:80"
-      - "443:443"
+      - "80:8080"
+      - "443:8443"
+    networks:
+      - edge
+      - internal
     depends_on:
       - order-producer-kotlin
       - audit-worker-dotnet
+      - notifications-service-rails
       - web-frontend-angular
 
   prometheus:
@@ -102,7 +178,9 @@ services:
     volumes:
       - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
+    networks:
+      - internal
     depends_on:
       - order-producer-kotlin
       - audit-worker-dotnet
@@ -112,11 +190,13 @@ services:
     container_name: eventbridge-grafana
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Set GRAFANA_PASSWORD in .env}
     volumes:
       - ./infra/grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    networks:
+      - internal
     depends_on:
       - prometheus
 

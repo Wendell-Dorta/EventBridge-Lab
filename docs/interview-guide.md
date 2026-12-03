@@ -1,49 +1,18 @@
 # Guia de Entrevista Técnica — EventBridge Lab
 
-Use este roteiro para revisar os conceitos do projeto antes de entrevistas para vagas **Java/Kotlin** (Santander F1RST, Softtek, CERC) e **.NET** (Webmotors).
+Roteiro rápido para revisar os conceitos de arquitetura distribuída, Ruby on Rails, Angular, .NET e DevSecOps implementados no projeto.
 
----
+## 1. Por que usar Transactional Outbox com fan-out no RabbitMQ?
+Para eliminar *dual-write* entre PostgreSQL e RabbitMQ. O pedido (`CREATED` ou `CANCELLED`) e o evento (`order.created` / `order.cancelled`) nascem juntos na mesma transação. O RabbitMQ faz *fan-out* via `TopicExchange` (`order.#`) para o worker `.NET 8` (auditoria) e o serviço `Rails` (notificações/webhooks) de forma totalmente desacoplada.
 
-## 1. "Por que você usou Transactional Outbox em vez de publicar direto no RabbitMQ?"
-**Resposta direta:**
-> "Porque publicar direto no broker depois de salvar no banco cria uma condição de *dual-write*: não existe transação distribuída simples entre PostgreSQL e RabbitMQ. Se o banco commitar e o RabbitMQ cair logo em seguida, eu perco o evento. Com o Outbox, eu gravo o pedido e o evento na **mesma transação ACID** do PostgreSQL. Um relay (`OutboxPublisher`) lê os eventos `PENDING` e garante entrega *at-least-once* para o broker."
+## 2. Como você protegeu o serviço Ruby on Rails contra SSRF?
+Como o serviço permite que administradores cadastrem URLs de webhook para receber notificações, um atacante poderia tentar apontar o servidor para `http://127.0.0.1` ou `http://169.254.169.254/latest/meta-data/`. O `SsrfGuard` (`notifications-service-rails/app/services/ssrf_guard.rb`) obriga `https://`, bloqueia hostnames locais e valida o IP (inclusive após resolução DNS) contra faixas privadas, loopback e link-local antes de salvar e antes de disparar o `Net::HTTP`. Além disso, o payload vai assinado com `X-EventBridge-Signature` (HMAC-SHA256).
 
-**Onde está no código:** `OrderService.kt` (gravação atômica) e `OutboxPublisher.kt` (relay com retentativa).
+## 3. Como funciona a autenticação unificada entre Kotlin, .NET 8, Rails e Angular?
+O serviço Kotlin autentica contra a tabela `users` (BCrypt custo 12, lockout após 5 falhas), emite um JWT HS256 de 15 minutos em cookie `HttpOnly; SameSite=Strict; Secure` (`eb_access_token`) e um refresh token rotacionado em banco (SHA-256). Tanto o `.NET 8` quanto o `Rails` validam o mesmo cookie JWT na borda interna, aplicando RBAC por role (`ADMIN`, `OPERATOR`, `AUDITOR`), enquanto o Angular nunca toca o JWT em `localStorage` e envia o `X-XSRF-TOKEN` automaticamente contra CSRF.
 
----
-
-## 2. "Se o Outbox garante entrega *at-least-once*, como você evita processar o mesmo pedido duas vezes no consumidor?"
-**Resposta direta:**
-> "Assumindo que mensagens duplicadas vão acontecer em rede distribuída e tornando o consumidor **idempotente**. No produtor, cada evento nasce com um `eventId` único (UUID). No worker .NET, antes de inserir o registro de auditoria, consulto se aquele `EventId` já foi processado e mantenho uma constraint `UNIQUE` em `audit_records.EventId`. Se vier duplicado, incremento a métrica de duplicados e dou `BasicAck` sem reprocessar."
-
-**Onde está no código:** `OrderEventProcessor.cs` e `AuditDbContext.cs` (`HasIndex(x => x.EventId).IsUnique()`).
-
----
-
-## 3. "O que acontece se chegar uma mensagem corrompida na fila? Ela trava a fila para sempre?"
-**Resposta direta:**
-> "Não. Se eu devolvesse a mensagem com `requeue: true`, ela entraria em loop infinito (*poison pill*) consumindo CPU e travando o consumidor. No meu worker .NET, eu separo erros de contrato (`InvalidEventContractException`) de erros transitórios. Erros transitórios fazem retry curto até 3 vezes; erros de contrato ou falhas após esgotar retries recebem `BasicNack` com `requeue: false`, e o RabbitMQ roteia automaticamente pela Dead Letter Exchange (`eventbridge.orders.dlx`) para a fila `eventbridge.orders.audit.dlq`, além de registrar o motivo em `dead_letter_records`."
-
-**Onde está no código:** `RabbitMqConfig.kt` (argumentos `x-dead-letter-exchange`) e `RabbitMqConsumerService.cs`.
-
----
-
-## 4. "Qual a diferença entre `Idempotency-Key` no HTTP e `EventId` na mensageria?"
-**Resposta direta:**
-> "São camadas diferentes de proteção: o `Idempotency-Key` protege a borda HTTP contra retentativas do cliente (por exemplo, usuário clicou duas vezes ou app mobile deu retry após timeout), evitando criar dois pedidos. Já o `EventId` protege o consumidor assíncrono contra reentrega do RabbitMQ (por exemplo, worker processou o evento mas caiu antes de enviar o ACK)."
-
----
-
-## 5. "Por que você integrou Kotlin/Spring Boot com C#/.NET 8 em vez de fazer tudo em uma linguagem só?"
-**Resposta direta:**
-> "Em empresas grandes como bancos e marketplaces, times diferentes usam stacks diferentes (legados em .NET convivendo com APIs novas em Java/Kotlin, ou vice-versa). Fiz esse laboratório justamente para provar interoperabilidade real: contrato JSON versionado, cuidado com tipos como `BigDecimal` -> `decimal` e `Instant` -> `DateTimeOffset`, e observabilidade unificada no mesmo Prometheus."
-
----
-
-## 6. Perguntas rápidas de C# / .NET (foco Webmotors) e Kotlin / Spring (foco Santander)
-- **Por que `IServiceScopeFactory` dentro do `BackgroundService` em .NET?**  
-  Porque `BackgroundService` é registrado como `Singleton`, enquanto `AuditDbContext` (EF Core) é `Scoped`. Injetar `DbContext` direto no construtor do `BackgroundService` causaria erro de *captive dependency* / concorrência de thread. Criar um `IServiceScope` por mensagem garante um `DbContext` limpo por operação.
-- **Por que `all-open` e `no-arg` no `kotlin-maven-plugin`?**  
-  Classes em Kotlin são `final` por padrão. O Spring precisa de proxies dinâmicos (CGLIB) para `@Configuration`, `@Service` e `@Transactional` (`plugin: spring`), e o Hibernate/JPA precisa de construtor sem argumentos via reflection para entidades `@Entity` (`plugin: jpa`).
-- **Por que `open-in-view: false` no `application.yml`?**  
-  Para evitar que conexões do pool HikariCP fiquem presas durante a serialização HTTP, forçando que todas as consultas necessárias aconteçam dentro da camada de serviço transacional.
+## 4. Quais práticas de DevSecOps estão aplicadas?
+- Zero credenciais hardcoded (`.env` gerado por script com segredos aleatórios e fail-fast em `prod`).
+- Containers executando como usuário não-root (`nginx-unprivileged`, `app` no .NET, `railsuser` no Rails) e `no-new-privileges:true`.
+- Segregação de rede (`edge` vs `internal`), TLS/HSTS, CSP restritiva (`script-src 'self'`), WAF no Nginx e Rate Limiting em múltiplas camadas.
+- Pipeline CI com **Gitleaks**, **Trivy**, **Brakeman** (SAST Rails), testes unitários/integrados nos 4 stacks e teste E2E completo em Docker Compose.

@@ -31,7 +31,7 @@ class SecurityConfig(
 ) {
 
     @Bean
-    fun passwordEncoder(): PasswordEncoder = BCryptPasswordEncoder()
+    fun passwordEncoder(): PasswordEncoder = BCryptPasswordEncoder(12)
 
     @Bean
     fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
@@ -53,6 +53,7 @@ class SecurityConfig(
                 csrf.csrfTokenRequestHandler(csrfHandler)
                 csrf.ignoringRequestMatchers(
                     "/api/v1/auth/login",
+                    "/api/v1/auth/register",
                     "/api/v1/auth/refresh",
                     "/actuator/**"
                 )
@@ -78,6 +79,7 @@ class SecurityConfig(
                 auth.requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                 auth.requestMatchers(
                     "/api/v1/auth/login",
+                    "/api/v1/auth/register",
                     "/api/v1/auth/refresh",
                     "/api/v1/auth/csrf",
                     "/actuator/health",
@@ -99,7 +101,7 @@ class SecurityConfig(
         val config = CorsConfiguration().apply {
             allowedOrigins = origins
             allowCredentials = true
-            allowedMethods = listOf("GET", "POST", "DELETE", "OPTIONS")
+            allowedMethods = listOf("GET", "POST", "PATCH", "DELETE", "OPTIONS")
             allowedHeaders = listOf("Content-Type", "Idempotency-Key", "X-XSRF-TOKEN")
             maxAge = 3600L
         }

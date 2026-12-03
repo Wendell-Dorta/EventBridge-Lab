@@ -14,7 +14,7 @@ public sealed class RabbitMqOptions
     public string Password { get; set; } = "guest";
     public string Exchange { get; set; } = "eventbridge.orders.exchange";
     public string Queue { get; set; } = "eventbridge.orders.audit.queue";
-    public string RoutingKey { get; set; } = "order.created";
+    public string RoutingKey { get; set; } = "order.#";
     public string DeadLetterExchange { get; set; } = "eventbridge.orders.dlx";
     public string DeadLetterQueue { get; set; } = "eventbridge.orders.audit.dlq";
     public string DeadLetterRoutingKey { get; set; } = "order.created.dlq";

@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = "server" ]; then
+  attempts=0
+  until bundle exec rails db:prepare; do
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 8 ]; then
+      echo "Database failed to become ready in time"
+      exit 1
+    fi
+    echo "Waiting for notifications_db ($attempts/8)..."
+    sleep 2
+  done
+  exec bundle exec puma -C config/puma.rb
+elif [ "${1:-}" = "consumer" ]; then
+  attempts=0
+  until bundle exec rails runner "ActiveRecord::Base.connection.execute('SELECT 1')" >/dev/null 2>&1 && bundle exec rails runner "NotificationDelivery.table_exists? || raise('no table')" >/dev/null 2>&1; do
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 15 ]; then
+      echo "Migrations not ready for consumer"
+      exit 1
+    fi
+    echo "Waiting for notifications migrations ($attempts/15)..."
+    sleep 2
+  done
+  exec bundle exec ruby bin/consumer
+else
+  exec "$@"
+fi

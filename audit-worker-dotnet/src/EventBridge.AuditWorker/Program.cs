@@ -52,6 +52,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
 builder.Services.AddAuthorization(options =>
 {
     options.AddPolicy("AuditRead", policy => policy.RequireRole("ADMIN", "AUDITOR"));
+    options.AddPolicy("AdminOnly", policy => policy.RequireRole("ADMIN"));
 });
 
 builder.Services.Configure<RabbitMqOptions>(builder.Configuration.GetSection("RabbitMq"));
@@ -63,10 +64,19 @@ builder.Services.AddHostedService<RabbitMqConsumerService>();
 
 var app = builder.Build();
 
-using (var scope = app.Services.CreateScope())
+for (var attempt = 1; attempt <= 5; attempt++)
 {
-    var db = scope.ServiceProvider.GetRequiredService<AuditDbContext>();
-    await db.Database.EnsureCreatedAsync();
+    try
+    {
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuditDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        break;
+    }
+    catch when (attempt < 5)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(2));
+    }
 }
 
 app.Use(async (context, next) =>
@@ -80,15 +90,47 @@ app.UseAuthorization();
 
 app.MapGet("/health", () => Results.Ok(new { status = "UP", service = "audit-worker-dotnet" }));
 
-app.MapGet("/api/v1/audits", async (AuditDbContext db, CancellationToken ct) =>
+app.MapGet("/api/v1/audits", async (
+    AuditDbContext db,
+    int page = 1,
+    int pageSize = 20,
+    string? eventType = null,
+    string? search = null,
+    CancellationToken ct = default) =>
 {
-    var items = await db.AuditRecords
-        .AsNoTracking()
+    var safePage = Math.Max(1, page);
+    var safeSize = Math.Clamp(pageSize, 1, 100);
+
+    var query = db.AuditRecords.AsNoTracking().AsQueryable();
+
+    if (!string.IsNullOrWhiteSpace(eventType))
+    {
+        var typeFilter = eventType.Trim();
+        query = query.Where(x => x.EventType == typeFilter);
+    }
+
+    if (!string.IsNullOrWhiteSpace(search))
+    {
+        var term = search.Trim().ToLower();
+        query = query.Where(x =>
+            x.CustomerId.ToLower().Contains(term) ||
+            x.TraceId.ToLower().Contains(term));
+    }
+
+    var totalCount = await query.CountAsync(ct);
+    var items = await query
         .OrderByDescending(x => x.ProcessedAt)
-        .Take(50)
+        .Skip((safePage - 1) * safeSize)
+        .Take(safeSize)
         .ToListAsync(ct);
 
-    return Results.Ok(items);
+    return Results.Ok(new
+    {
+        items,
+        page = safePage,
+        pageSize = safeSize,
+        totalCount
+    });
 }).RequireAuthorization("AuditRead");
 
 app.MapGet("/api/v1/audits/dead-letters", async (AuditDbContext db, CancellationToken ct) =>
@@ -101,6 +143,29 @@ app.MapGet("/api/v1/audits/dead-letters", async (AuditDbContext db, Cancellation
 
     return Results.Ok(items);
 }).RequireAuthorization("AuditRead");
+
+app.MapPost("/api/v1/audits/dead-letters/{id:guid}/reprocess", async (
+    Guid id,
+    AuditDbContext db,
+    IEventProcessor processor,
+    CancellationToken ct) =>
+{
+    var record = await db.DeadLetterRecords.FirstOrDefaultAsync(x => x.Id == id, ct);
+    if (record is null)
+        return Results.NotFound(new { detail = "Dead letter record not found" });
+
+    try
+    {
+        var outcome = await processor.ProcessAsync(record.RawPayload, ct);
+        db.DeadLetterRecords.Remove(record);
+        await db.SaveChangesAsync(ct);
+        return Results.Ok(new { reprocessed = true, outcome = outcome.ToString() });
+    }
+    catch (InvalidEventContractException ex)
+    {
+        return Results.BadRequest(new { reprocessed = false, detail = ex.Message });
+    }
+}).RequireAuthorization("AdminOnly");
 
 app.MapMetrics();
 
