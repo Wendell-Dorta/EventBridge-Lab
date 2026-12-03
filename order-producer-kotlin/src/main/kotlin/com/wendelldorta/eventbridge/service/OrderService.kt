@@ -13,8 +13,11 @@ import com.wendelldorta.eventbridge.repository.OutboxEventRepository
 import com.wendelldorta.eventbridge.security.AuthPrincipal
 import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.MeterRegistry
+import jakarta.persistence.criteria.Predicate
 import org.slf4j.LoggerFactory
 import org.springframework.data.domain.PageRequest
+import org.springframework.data.domain.Sort
+import org.springframework.data.jpa.domain.Specification
 import org.springframework.security.access.AccessDeniedException
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -168,11 +171,30 @@ class OrderService(
             principal.customerScope
         }
         val normalizedSearch = search?.trim()?.takeIf { it.isNotEmpty() }
-        val result = orderRepository.searchOrders(
-            customerId = customerFilter,
-            status = status,
-            search = normalizedSearch,
-            pageable = PageRequest.of(page.coerceAtLeast(0), size.coerceIn(1, 100))
+        val spec = Specification<Order> { root, _, cb ->
+            val predicates = mutableListOf<Predicate>()
+            if (customerFilter != null) {
+                predicates += cb.equal(root.get<String>("customerId"), customerFilter)
+            }
+            if (status != null) {
+                predicates += cb.equal(root.get<OrderStatus>("status"), status)
+            }
+            if (normalizedSearch != null) {
+                val pattern = "%${normalizedSearch.lowercase()}%"
+                predicates += cb.or(
+                    cb.like(cb.lower(root.get("customerId")), pattern),
+                    cb.like(cb.lower(root.get("idempotencyKey")), pattern)
+                )
+            }
+            cb.and(*predicates.toTypedArray())
+        }
+        val result = orderRepository.findAll(
+            spec,
+            PageRequest.of(
+                page.coerceAtLeast(0),
+                size.coerceIn(1, 100),
+                Sort.by(Sort.Direction.DESC, "createdAt")
+            )
         )
         return PageResponse(
             items = result.content.map { OrderResponse.from(it) },
