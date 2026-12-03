@@ -37,6 +37,9 @@ class OutboxEvent(
     @Column(name = "created_at", nullable = false)
     val createdAt: Instant = Instant.now(),
 
+    @Column(name = "next_attempt_at", nullable = false)
+    var nextAttemptAt: Instant = Instant.now(),
+
     @Column(name = "published_at")
     var publishedAt: Instant? = null
 )

@@ -21,6 +21,7 @@ import org.springframework.transaction.annotation.Transactional
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.ThreadLocalRandom
 
 class OutboxEventNotFoundException(id: UUID) : RuntimeException("Outbox event $id not found")
 
@@ -47,7 +48,11 @@ class OutboxPublisher(
     @Scheduled(fixedDelayString = "\${app.outbox.poll-interval-ms:2000}")
     @Transactional
     fun publishPendingEvents() {
-        val pendingEvents = outboxEventRepository.findTop50ByStatusOrderByCreatedAtAsc(OutboxStatus.PENDING)
+        val pendingEvents = outboxEventRepository.claimPendingBatch(
+            OutboxStatus.PENDING,
+            Instant.now(),
+            PageRequest.of(0, 50)
+        )
         if (pendingEvents.isEmpty()) return
 
         for (event in pendingEvents) {
@@ -80,6 +85,10 @@ class OutboxPublisher(
             event.lastError = ex.message?.take(500) ?: ex.javaClass.simpleName
             if (event.retryCount >= maxRetries) {
                 event.status = OutboxStatus.FAILED
+            } else {
+                val backoffSeconds = minOf(60L, 1L shl event.retryCount.coerceAtMost(6))
+                val jitterMs = ThreadLocalRandom.current().nextLong(0, 500)
+                event.nextAttemptAt = Instant.now().plusSeconds(backoffSeconds).plusMillis(jitterMs)
             }
             outboxEventRepository.save(event)
             failedCounter.increment()
@@ -91,11 +100,15 @@ class OutboxPublisher(
     }
 
     @Transactional(readOnly = true)
-    fun getStats(): OutboxStatsResponse = OutboxStatsResponse(
-        pending = outboxEventRepository.countByStatus(OutboxStatus.PENDING),
-        published = outboxEventRepository.countByStatus(OutboxStatus.PUBLISHED),
-        failed = outboxEventRepository.countByStatus(OutboxStatus.FAILED)
-    )
+    fun getStats(): OutboxStatsResponse {
+        val counts = outboxEventRepository.countGroupedByStatus()
+            .associate { row -> (row[0] as OutboxStatus) to (row[1] as Number).toLong() }
+        return OutboxStatsResponse(
+            pending = counts[OutboxStatus.PENDING] ?: 0L,
+            published = counts[OutboxStatus.PUBLISHED] ?: 0L,
+            failed = counts[OutboxStatus.FAILED] ?: 0L
+        )
+    }
 
     @Transactional(readOnly = true)
     fun listEvents(status: OutboxStatus?, page: Int, size: Int): PageResponse<OutboxEventResponse> {
@@ -121,6 +134,7 @@ class OutboxPublisher(
         event.retryCount = 0
         event.lastError = null
         event.publishedAt = null
+        event.nextAttemptAt = Instant.now()
         return OutboxEventResponse.from(outboxEventRepository.save(event))
     }
 

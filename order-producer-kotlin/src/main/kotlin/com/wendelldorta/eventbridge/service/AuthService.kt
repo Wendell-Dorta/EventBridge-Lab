@@ -8,6 +8,7 @@ import com.wendelldorta.eventbridge.security.AuthPrincipal
 import com.wendelldorta.eventbridge.security.JwtService
 import com.wendelldorta.eventbridge.security.RegisterRequest
 import org.springframework.beans.factory.annotation.Value
+import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
@@ -38,6 +39,9 @@ class AuthService(
     @Value("\${app.security.refresh-token-days:7}") private val refreshTokenDays: Long
 ) {
     private val secureRandom = SecureRandom()
+    private val dummyBcryptHash: String by lazy {
+        passwordEncoder.encode("EventBridgeDummyTimingGuard!123")
+    }
 
     companion object {
         const val MAX_FAILED_ATTEMPTS = 5
@@ -82,13 +86,15 @@ class AuthService(
         val normalizedUser = username.trim().lowercase()
         val user = appUserRepository.findByUsernameIgnoreCase(normalizedUser)
             ?: run {
+                passwordEncoder.matches(rawPassword, dummyBcryptHash)
                 securityAuditService.record("LOGIN_FAILED", normalizedUser, normalizedUser, ipAddress, "Unknown user")
                 throw InvalidCredentialsException("Invalid username or password")
             }
 
         if (!user.active) {
+            passwordEncoder.matches(rawPassword, dummyBcryptHash)
             securityAuditService.record("LOGIN_FAILED", user.username, user.username, ipAddress, "User disabled")
-            throw InvalidCredentialsException("User account is disabled")
+            throw InvalidCredentialsException("Invalid username or password")
         }
 
         val now = Instant.now()
@@ -180,6 +186,13 @@ class AuthService(
             it.revoked = true
             refreshTokenRepository.save(it)
         }
+    }
+
+    @Scheduled(cron = "0 0 * * * *")
+    @Transactional
+    fun purgeExpiredRefreshTokens() {
+        val cutoff = Instant.now().minus(1, ChronoUnit.DAYS)
+        refreshTokenRepository.deleteExpiredBefore(cutoff)
     }
 
     private fun issueTokenPair(principal: AuthPrincipal): AuthTokensResult {

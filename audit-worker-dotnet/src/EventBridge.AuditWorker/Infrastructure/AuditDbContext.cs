@@ -15,6 +15,9 @@ public sealed class AuditDbContext(DbContextOptions<AuditDbContext> options) : D
             entity.ToTable("audit_records");
             entity.HasKey(x => x.Id);
             entity.HasIndex(x => x.EventId).IsUnique();
+            entity.HasIndex(x => x.ProcessedAt);
+            entity.HasIndex(x => new { x.EventType, x.ProcessedAt });
+            entity.HasIndex(x => x.CustomerId);
             entity.Property(x => x.CustomerId).HasMaxLength(100).IsRequired();
             entity.Property(x => x.Amount).HasPrecision(15, 2);
             entity.Property(x => x.Currency).HasMaxLength(3).IsRequired();
@@ -26,6 +29,7 @@ public sealed class AuditDbContext(DbContextOptions<AuditDbContext> options) : D
         {
             entity.ToTable("dead_letter_records");
             entity.HasKey(x => x.Id);
+            entity.HasIndex(x => x.FailedAt);
             entity.Property(x => x.RawPayload).IsRequired();
             entity.Property(x => x.ErrorReason).HasMaxLength(1000).IsRequired();
             entity.Property(x => x.TraceId).HasMaxLength(120);

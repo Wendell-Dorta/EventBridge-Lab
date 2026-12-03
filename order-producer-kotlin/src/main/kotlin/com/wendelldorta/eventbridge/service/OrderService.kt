@@ -15,6 +15,7 @@ import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.MeterRegistry
 import jakarta.persistence.criteria.Predicate
 import org.slf4j.LoggerFactory
+import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Sort
 import org.springframework.data.jpa.domain.Specification
@@ -73,7 +74,13 @@ class OrderService(
             idempotencyKey = idempotencyKey,
             createdAt = now
         )
-        val savedOrder = orderRepository.save(order)
+        val savedOrder = try {
+            orderRepository.saveAndFlush(order)
+        } catch (ex: DataIntegrityViolationException) {
+            val concurrent = orderRepository.findByIdempotencyKey(idempotencyKey) ?: throw ex
+            enforceCustomerReadScope(principal, concurrent.customerId)
+            return CreateOrderResult(order = OrderResponse.from(concurrent), created = false)
+        }
 
         val eventId = UUID.randomUUID()
         val eventPayload = OrderCreatedEvent(

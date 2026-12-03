@@ -50,4 +50,17 @@ describe('AuthService', () => {
     expect(service.isAuthenticated()).toBeFalse();
     expect(service.user()).toBeNull();
   });
+
+  it('should coalesce concurrent refresh calls into a single HTTP request (single-flight)', () => {
+    let completed = 0;
+    service.refresh().subscribe(() => completed++);
+    service.refresh().subscribe(() => completed++);
+
+    const refreshReqs = httpMock.match('/api/v1/auth/refresh');
+    expect(refreshReqs.length).toBe(1);
+    refreshReqs[0].flush({ username: 'admin', roles: ['ADMIN'], customerScope: '*' });
+
+    expect(completed).toBe(2);
+    expect(service.user()?.username).toBe('admin');
+  });
 });

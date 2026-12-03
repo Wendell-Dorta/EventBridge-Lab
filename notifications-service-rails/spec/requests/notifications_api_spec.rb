@@ -48,4 +48,30 @@ RSpec.describe "Notifications API", type: :request do
     body = JSON.parse(response.body)
     expect(body["maskedSecret"]).to eq("str***999")
   end
+
+  it "enforces double-submit CSRF when authenticating via HttpOnly cookie" do
+    token = build_jwt(username: "admin", roles: ["ADMIN"])
+    headers = {
+      "CONTENT_TYPE" => "application/json",
+      "HTTP_COOKIE" => "eb_access_token=#{token}; XSRF-TOKEN=valid-csrf-token"
+    }
+
+    post "/api/v1/notifications/webhooks",
+         params: {
+           name: "Missing CSRF",
+           targetUrl: "https://hooks.example.com/no-csrf",
+           secretHmac: "strong-hmac-secret-key-999"
+         }.to_json,
+         headers: headers
+    expect(response).to have_http_status(:forbidden)
+
+    post "/api/v1/notifications/webhooks",
+         params: {
+           name: "With CSRF",
+           targetUrl: "https://hooks.example.com/with-csrf",
+           secretHmac: "strong-hmac-secret-key-999"
+         }.to_json,
+         headers: headers.merge("X-XSRF-TOKEN" => "valid-csrf-token")
+    expect(response).to have_http_status(:created)
+  end
 end

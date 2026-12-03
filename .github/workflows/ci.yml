@@ -239,16 +239,24 @@ jobs:
           echo "$DELIVERIES" | grep -q 'order.created'
           echo "$DELIVERIES" | grep -q 'order.cancelled'
 
-          # 6. Rails SSRF Guard check
+          # 6. Rails Double-Submit CSRF + SSRF Guard check
+          CSRF_BLOCK_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /dev/null -w "%{http_code}" \
+            -X POST https://localhost/api/v1/notifications/webhooks \
+            -H "Content-Type: application/json" \
+            -d '{"name":"NoCSRF","targetUrl":"https://hooks.example.com/nocsrf","secretHmac":"strong-hmac-secret-1234"}')
+          [ "$CSRF_BLOCK_CODE" = "403" ]
+
           SSRF_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /dev/null -w "%{http_code}" \
             -X POST https://localhost/api/v1/notifications/webhooks \
             -H "Content-Type: application/json" \
+            -H "X-XSRF-TOKEN: $XSRF" \
             -d '{"name":"SSRF","targetUrl":"http://169.254.169.254/latest/meta-data/","secretHmac":"strong-hmac-secret-1234"}')
           [ "$SSRF_CODE" = "422" ]
 
           WH_CODE=$(curl -k -s -b /tmp/admin_cookies.txt -o /dev/null -w "%{http_code}" \
             -X POST https://localhost/api/v1/notifications/webhooks \
             -H "Content-Type: application/json" \
+            -H "X-XSRF-TOKEN: $XSRF" \
             -d '{"name":"Partner","targetUrl":"https://hooks.example.com/eventbridge","secretHmac":"strong-hmac-secret-1234"}')
           [ "$WH_CODE" = "201" ]
 

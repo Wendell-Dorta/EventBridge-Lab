@@ -9,6 +9,7 @@ import com.wendelldorta.eventbridge.security.UserSummaryResponse
 import com.wendelldorta.eventbridge.service.SecurityAuditService
 import io.swagger.v3.oas.annotations.Operation
 import io.swagger.v3.oas.annotations.tags.Tag
+import org.springframework.data.domain.PageRequest
 import org.springframework.http.ResponseEntity
 import org.springframework.security.access.prepost.PreAuthorize
 import org.springframework.security.core.annotation.AuthenticationPrincipal
@@ -20,6 +21,8 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import java.util.UUID
+
+class UserNotFoundException(id: UUID) : RuntimeException("User $id not found")
 
 @RestController
 @RequestMapping("/api/v1/admin")
@@ -33,7 +36,7 @@ class AdminController(
     @Operation(summary = "Lista todos os usuários cadastrados")
     fun listUsers(): ResponseEntity<List<UserSummaryResponse>> =
         ResponseEntity.ok(
-            appUserRepository.findAll().sortedBy { it.createdAt }.map { user ->
+            appUserRepository.findAllByOrderByCreatedAtAsc(PageRequest.of(0, 200)).content.map { user ->
                 UserSummaryResponse(
                     id = user.id,
                     username = user.username,
@@ -56,16 +59,26 @@ class AdminController(
         @RequestBody request: UpdateUserRequest,
         @AuthenticationPrincipal actor: AuthPrincipal
     ): ResponseEntity<UserSummaryResponse> {
-        val user = appUserRepository.findById(id).orElseThrow { IllegalArgumentException("User $id not found") }
+        val user = appUserRepository.findById(id).orElseThrow { UserNotFoundException(id) }
 
+        val isSelf = user.username.equals(actor.username, ignoreCase = true)
         request.roles?.let { requestedRoles ->
             val validRoles = requestedRoles.map { it.trim().uppercase() }
                 .filter { it in setOf("ADMIN", "OPERATOR", "AUDITOR") }
-            if (validRoles.isNotEmpty()) {
-                user.roles = validRoles.distinct().joinToString(",")
+            if (validRoles.isEmpty()) {
+                throw IllegalArgumentException("At least one valid role (ADMIN, OPERATOR, AUDITOR) is required")
             }
+            if (isSelf && !validRoles.contains("ADMIN")) {
+                throw IllegalStateException("Administrators cannot remove their own ADMIN role")
+            }
+            user.roles = validRoles.distinct().joinToString(",")
         }
-        request.active?.let { user.active = it }
+        request.active?.let { activeFlag ->
+            if (isSelf && !activeFlag) {
+                throw IllegalStateException("Administrators cannot disable their own account")
+            }
+            user.active = activeFlag
+        }
         request.customerScope?.trim()?.takeIf { it.isNotEmpty() }?.let { user.customerScope = it }
         if (request.unlock == true) {
             user.failedLoginAttempts = 0

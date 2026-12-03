@@ -1,6 +1,7 @@
 require "json"
 require "net/http"
 require "openssl"
+require "set"
 
 class EventNotificationProcessor
   class InvalidPayloadError < StandardError; end
@@ -16,20 +17,21 @@ class EventNotificationProcessor
       event_id.empty? || order_id.empty? || event_type.empty? || customer_id.empty?
 
     active_webhooks = WebhookEndpoint.where(active: true).select { |w| w.handles_event?(event_type) }
+    existing_by_target = NotificationDelivery.where(event_id: event_id).index_by(&:target_url)
 
     if active_webhooks.empty?
-      return [record_in_app_delivery(event_id, order_id, event_type, customer_id)]
+      return [record_in_app_delivery(event_id, order_id, event_type, customer_id, existing_by_target)]
     end
 
     active_webhooks.map do |webhook|
-      deliver_to_webhook(webhook, raw_payload, event_id, order_id, event_type, customer_id)
+      deliver_to_webhook(webhook, raw_payload, event_id, order_id, event_type, customer_id, existing_by_target)
     end
   rescue JSON::ParserError => e
     raise InvalidPayloadError, "Malformed JSON payload: #{e.message}"
   end
 
-  def self.record_in_app_delivery(event_id, order_id, event_type, customer_id)
-    existing = NotificationDelivery.find_by(event_id: event_id, target_url: "internal://in-app")
+  def self.record_in_app_delivery(event_id, order_id, event_type, customer_id, existing_by_target)
+    existing = existing_by_target["internal://in-app"]
     return existing if existing
 
     delivery = NotificationDelivery.create!(
@@ -47,10 +49,12 @@ class EventNotificationProcessor
       "[Notifications] Recorded internal delivery event_id=#{event_id} type=#{event_type} customer=#{mask_id(customer_id)}"
     )
     delivery
+  rescue ActiveRecord::RecordNotUnique
+    NotificationDelivery.find_by!(event_id: event_id, target_url: "internal://in-app")
   end
 
-  def self.deliver_to_webhook(webhook, raw_payload, event_id, order_id, event_type, customer_id)
-    existing = NotificationDelivery.find_by(event_id: event_id, target_url: webhook.target_url)
+  def self.deliver_to_webhook(webhook, raw_payload, event_id, order_id, event_type, customer_id, existing_by_target)
+    existing = existing_by_target[webhook.target_url]
     return existing if existing
 
     signature = "sha256=#{OpenSSL::HMAC.hexdigest('SHA256', webhook.secret_hmac, raw_payload.to_s)}"
@@ -59,10 +63,12 @@ class EventNotificationProcessor
     error_msg = nil
 
     begin
-      SsrfGuard.validate!(webhook.target_url)
-      uri = URI.parse(webhook.target_url)
+      resolved = SsrfGuard.validate_and_resolve!(webhook.target_url, require_resolution: true)
+      uri = resolved[:uri]
       http = Net::HTTP.new(uri.host, uri.port)
+      http.ipaddr = resolved[:pinned_ip] if resolved[:pinned_ip].present?
       http.use_ssl = true
+      http.verify_mode = OpenSSL::SSL::VERIFY_PEER
       http.open_timeout = 3
       http.read_timeout = 5
 
@@ -74,7 +80,7 @@ class EventNotificationProcessor
 
       res = http.request(req)
       code = res.code.to_i
-      status = code.between?(200, 299) ? "DELIVERED" : "FAILED"
+      status = res.is_a?(Net::HTTPSuccess) ? "DELIVERED" : "FAILED"
       error_msg = "HTTP #{code}" unless status == "DELIVERED"
     rescue StandardError => e
       status = "FAILED"
@@ -94,6 +100,8 @@ class EventNotificationProcessor
       error_message: error_msg,
       delivered_at: Time.current
     )
+  rescue ActiveRecord::RecordNotUnique
+    NotificationDelivery.find_by!(event_id: event_id, target_url: webhook.target_url)
   end
 
   def self.mask_id(value)

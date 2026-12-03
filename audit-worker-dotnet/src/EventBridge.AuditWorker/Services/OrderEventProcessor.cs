@@ -64,7 +64,19 @@ public sealed class OrderEventProcessor(
         };
 
         dbContext.AuditRecords.Add(record);
-        await dbContext.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
+        {
+            dbContext.Entry(record).State = EntityState.Detached;
+            AuditMetrics.EventsDuplicatedTotal.Inc();
+            logger.LogWarning(
+                "Concurrent duplicate event skipped via unique index. EventId={EventId} OrderId={OrderId} TraceId={TraceId}",
+                evt.EventId, evt.OrderId, evt.TraceId);
+            return EventProcessingOutcome.Duplicate;
+        }
 
         AuditMetrics.EventsProcessedTotal.Inc();
         logger.LogInformation(
@@ -72,6 +84,14 @@ public sealed class OrderEventProcessor(
             evt.EventId, evt.OrderId, MaskId(record.CustomerId), evt.Amount, evt.Currency, record.TraceId);
 
         return EventProcessingOutcome.Processed;
+    }
+
+    private static bool IsUniqueConstraintViolation(DbUpdateException ex)
+    {
+        var message = $"{ex.Message} {ex.InnerException?.Message}";
+        return message.Contains("23505", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("UNIQUE constraint failed", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("duplicate key", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string MaskId(string value) =>

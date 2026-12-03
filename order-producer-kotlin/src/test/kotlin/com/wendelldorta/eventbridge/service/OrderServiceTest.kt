@@ -23,6 +23,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.security.access.AccessDeniedException
 import java.math.BigDecimal
 import java.util.Optional
@@ -56,7 +57,7 @@ class OrderServiceTest {
             currency = "BRL"
         )
         whenever(orderRepository.findByIdempotencyKey("idem-1")).thenReturn(null)
-        whenever(orderRepository.save(any<Order>())).thenAnswer { it.arguments[0] as Order }
+        whenever(orderRepository.saveAndFlush(any<Order>())).thenAnswer { it.arguments[0] as Order }
         whenever(outboxEventRepository.save(any<OutboxEvent>())).thenAnswer { it.arguments[0] as OutboxEvent }
 
         val result = orderService.createOrder(request, "idem-1", adminPrincipal)
@@ -133,5 +134,31 @@ class OrderServiceTest {
         val outboxCaptor = argumentCaptor<OutboxEvent>()
         verify(outboxEventRepository).save(outboxCaptor.capture())
         assertEquals("order.cancelled", outboxCaptor.firstValue.eventType)
+    }
+
+    @Test
+    fun `should recover idempotently when concurrent request triggers DataIntegrityViolationException`() {
+        val existingOrder = Order(
+            customerId = "cust-race-01",
+            amount = BigDecimal("88.00"),
+            currency = "BRL",
+            idempotencyKey = "idem-race"
+        )
+        whenever(orderRepository.findByIdempotencyKey("idem-race"))
+            .thenReturn(null)
+            .thenReturn(existingOrder)
+        whenever(orderRepository.saveAndFlush(any<Order>()))
+            .thenThrow(DataIntegrityViolationException("ux_orders_idempotency_key"))
+
+        val request = CreateOrderRequest(
+            customerId = "cust-race-01",
+            amount = BigDecimal("88.00"),
+            currency = "BRL"
+        )
+        val result = orderService.createOrder(request, "idem-race", adminPrincipal)
+
+        assertFalse(result.created)
+        assertEquals(existingOrder.id, result.order.id)
+        verify(outboxEventRepository, never()).save(any())
     }
 }

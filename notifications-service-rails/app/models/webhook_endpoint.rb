@@ -1,3 +1,5 @@
+require "set"
+
 class WebhookEndpoint < ApplicationRecord
   validates :name, presence: true, length: { maximum: 80 }
   validates :target_url, presence: true, length: { maximum: 500 }
@@ -6,7 +8,7 @@ class WebhookEndpoint < ApplicationRecord
   validate :validate_safe_target_url
 
   def handles_event?(event_type)
-    subscribed_events.split(",").map(&:strip).include?(event_type)
+    subscribed_event_set.include?(event_type.to_s.strip)
   end
 
   def masked_secret
@@ -16,6 +18,10 @@ class WebhookEndpoint < ApplicationRecord
   end
 
   private
+
+  def subscribed_event_set
+    @subscribed_event_set ||= subscribed_events.to_s.split(",").map(&:strip).to_set
+  end
 
   def validate_safe_target_url
     SsrfGuard.validate!(target_url)

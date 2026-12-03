@@ -1,6 +1,6 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { Observable, catchError, of, tap } from 'rxjs';
+import { Observable, catchError, finalize, of, shareReplay, tap } from 'rxjs';
 import { LoginPayload, RegisterPayload, UserProfile } from '../models/api.models';
 
 @Injectable({ providedIn: 'root' })
@@ -8,6 +8,7 @@ export class AuthService {
   private readonly http = inject(HttpClient);
 
   private readonly _user = signal<UserProfile | null>(null);
+  private refreshInFlight$: Observable<UserProfile> | null = null;
   readonly user = this._user.asReadonly();
   readonly isAuthenticated = computed(() => this._user() !== null);
 
@@ -28,9 +29,18 @@ export class AuthService {
   }
 
   refresh(): Observable<UserProfile> {
-    return this.http
-      .post<UserProfile>('/api/v1/auth/refresh', {}, { withCredentials: true })
-      .pipe(tap((profile) => this._user.set(profile)));
+    if (!this.refreshInFlight$) {
+      this.refreshInFlight$ = this.http
+        .post<UserProfile>('/api/v1/auth/refresh', {}, { withCredentials: true })
+        .pipe(
+          tap((profile) => this._user.set(profile)),
+          finalize(() => {
+            this.refreshInFlight$ = null;
+          }),
+          shareReplay(1)
+        );
+    }
+    return this.refreshInFlight$;
   }
 
   loadCurrentUser(): Observable<UserProfile | null> {

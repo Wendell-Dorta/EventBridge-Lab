@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Wendell-Dorta/EventBridge-Lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Wendell-Dorta/EventBridge-Lab/actions/workflows/ci.yml)
 
-Aplicação orientada a eventos que integra quatro ecossistemas — **Angular 19 + Bootstrap 5**, **Kotlin (Spring Boot 3)**, **C# (.NET 8)** e **Ruby on Rails 7.2** — através do **RabbitMQ**, protegidos por um proxy reverso **Nginx (HTTPS/WAF)** e com práticas completas de **DevSecOps** e **LGPD**.
+Aplicação orientada a eventos que integra quatro ecossistemas — **Angular 19 + Bootstrap 5**, **Kotlin (Spring Boot 3)**, **C# (.NET 8)** e **Ruby on Rails 8** — através do **RabbitMQ**, protegidos por um proxy reverso **Nginx (HTTPS/WAF)** e com práticas completas de **DevSecOps**, **LGPD** e otimizações de alta concorrência.
 
 O foco do projeto é resolver cenários reais de produção: evitar perda de eventos após o `COMMIT` (*Transactional Outbox*), impedir processamento duplicado (idempotência no HTTP e nos consumidores), suportar *fan-out* de eventos (`order.created` e `order.cancelled`) para múltiplos serviços independentes e aplicar defesa em profundidade.
 
@@ -14,7 +14,7 @@ flowchart LR
 
     Proxy -->|"/api/v1/orders, /auth, /admin, /privacy"| API["order-producer-kotlin<br/>(Spring Boot 3 + Spring Security)"]
     Proxy -->|"/api/v1/audits"| Worker["audit-worker-dotnet<br/>(.NET 8 + JWT Auth)"]
-    Proxy -->|"/api/v1/notifications"| Rails["notifications-service-rails<br/>(Rails 7.2 + SSRF Guard + HMAC)"]
+    Proxy -->|"/api/v1/notifications"| Rails["notifications-service-rails<br/>(Rails 8 + SSRF Guard + HMAC + CSRF)"]
     Proxy -->|"/"| Browser
 
     API -->|"Transação ACID"| OrdersDB[("PostgreSQL (orders_db)<br/>orders, outbox_events, users, refresh_tokens, security_audit_logs")]
@@ -30,7 +30,7 @@ flowchart LR
 - **Front-end:** Angular 19 (Standalone), Bootstrap 5, TypeScript, Jasmine & Karma.
 - **Produtor:** Kotlin 1.9, Java 21, Spring Boot 3.4, Spring Security, JJWT, Spring Data JPA, Flyway, Micrometer.
 - **Worker de Auditoria:** C#, .NET 8, `BackgroundService`, JwtBearer Auth, EF Core 8 (Npgsql), `RabbitMQ.Client`, Serilog, `prometheus-net`.
-- **Serviço de Notificações:** Ruby 3.3, Rails 7.2 (API-only), Bunny (RabbitMQ), Rack::Attack, JWT, RSpec e Brakeman (SAST).
+- **Serviço de Notificações:** Ruby 3.3, Rails 8.0 (API-only), Bunny (RabbitMQ), Rack::Attack, JWT, CSRF Double-Submit, SSRF Guard com pinagem DNS, RSpec e Brakeman (SAST).
 - **Gateway & DevSecOps:** Nginx Unprivileged (TLS, HSTS, CSP, WAF, Rate Limit), redes Docker segregadas (`edge`/`internal`), containers non-root, `no-new-privileges`, Gitleaks e Trivy no CI.
 
 ## Estrutura de pastas
@@ -51,25 +51,22 @@ EventBridge-Lab/
 
 ## Como rodar
 
-### 1. Gerar o `.env` local (segredos criptográficos)
+### Subida rápida em um comando (recomendado)
 
 No Windows (PowerShell):
 ```powershell
-.\scripts\init-dev-env.ps1
+.\scripts\up.ps1
 ```
 
 No Linux / macOS:
 ```bash
-./scripts/init-dev-env.sh
+./scripts/up.sh
 ```
 
-O script gera o `.env` com senhas fortes para PostgreSQL, RabbitMQ, JWT, Rails e imprime a senha gerada para o usuário inicial `admin`.
+Esse script gera o `.env` criptográfico se ainda não existir, garante um volume PostgreSQL limpo na inicialização inicial e sobe toda a stack com `docker compose up --build -d`.
 
-### 2. Subir os containers
-
-```bash
-docker compose up --build -d
-```
+> **Erro ao rodar `docker compose` diretamente (`required variable ... is missing a value` ou erro de senha no PostgreSQL)?**
+> Significa que o arquivo `.env` ainda não foi criado ou há um volume antigo (`eventbridge-lab_postgres_data`) inicializado com credenciais anteriores. Rode `.\scripts\up.ps1 -ResetVolumes` (ou `docker compose down -v && .\scripts\init-dev-env.ps1 && docker compose up --build -d`).
 
 Acesse **`https://localhost`** no navegador (aceite o alerta do certificado autoassinado de desenvolvimento local). Você também pode criar novas contas `OPERATOR` diretamente em `/register` (com política de senha forte e consentimento LGPD).
 
@@ -108,6 +105,7 @@ npx ng test --watch=false --browsers=ChromeHeadlessCI
 
 ## Documentação
 
+- [System Design, Análise Big O, Índices e Mitigações AppSec](./docs/system-design-and-optimization.md)
 - [Segurança e DevSecOps (TLS, WAF, CSP, CSRF, Auth, Lockout, RBAC/ABAC, SSRF, LGPD)](./docs/security.md)
 - [Detalhes de arquitetura e garantias de entrega](./docs/architecture.md)
 - [Guia de revisão técnica (perguntas e respostas)](./docs/interview-guide.md)

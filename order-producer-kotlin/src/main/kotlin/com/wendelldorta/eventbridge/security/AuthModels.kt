@@ -19,9 +19,11 @@ data class AuthPrincipal(
 
 data class LoginRequest(
     @field:NotBlank(message = "username is required")
+    @field:Size(max = 60)
     val username: String,
 
     @field:NotBlank(message = "password is required")
+    @field:Size(max = 72, message = "password must not exceed 72 characters")
     val password: String
 )
 

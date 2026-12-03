@@ -5,6 +5,7 @@ import com.wendelldorta.eventbridge.service.DuplicateUserException
 import com.wendelldorta.eventbridge.service.InvalidCredentialsException
 import com.wendelldorta.eventbridge.service.OrderNotFoundException
 import com.wendelldorta.eventbridge.service.OutboxEventNotFoundException
+import org.slf4j.LoggerFactory
 import org.springframework.http.HttpStatus
 import org.springframework.http.ProblemDetail
 import org.springframework.security.access.AccessDeniedException
@@ -15,8 +16,9 @@ import java.net.URI
 
 @RestControllerAdvice
 class GlobalExceptionHandler {
+    private val log = LoggerFactory.getLogger(javaClass)
 
-    @ExceptionHandler(OrderNotFoundException::class, OutboxEventNotFoundException::class)
+    @ExceptionHandler(OrderNotFoundException::class, OutboxEventNotFoundException::class, UserNotFoundException::class)
     fun handleNotFound(ex: RuntimeException): ProblemDetail {
         val problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, ex.message ?: "Resource not found")
         problem.title = "Resource Not Found"
@@ -48,6 +50,14 @@ class GlobalExceptionHandler {
         return problem
     }
 
+    @ExceptionHandler(IllegalArgumentException::class)
+    fun handleBadRequest(ex: IllegalArgumentException): ProblemDetail {
+        val problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, ex.message ?: "Invalid request")
+        problem.title = "Bad Request"
+        problem.type = URI.create("https://eventbridge.local/errors/bad-request")
+        return problem
+    }
+
     @ExceptionHandler(AccessDeniedException::class)
     fun handleAccessDenied(ex: AccessDeniedException): ProblemDetail {
         val problem = ProblemDetail.forStatusAndDetail(HttpStatus.FORBIDDEN, ex.message ?: "Access denied")
@@ -63,6 +73,18 @@ class GlobalExceptionHandler {
         problem.type = URI.create("https://eventbridge.local/errors/validation")
         val errors = ex.bindingResult.fieldErrors.associate { it.field to (it.defaultMessage ?: "invalid") }
         problem.setProperty("errors", errors)
+        return problem
+    }
+
+    @ExceptionHandler(Exception::class)
+    fun handleUnexpected(ex: Exception): ProblemDetail {
+        log.error("Unhandled internal error", ex)
+        val problem = ProblemDetail.forStatusAndDetail(
+            HttpStatus.INTERNAL_SERVER_ERROR,
+            "An unexpected internal error occurred"
+        )
+        problem.title = "Internal Server Error"
+        problem.type = URI.create("https://eventbridge.local/errors/internal")
         return problem
     }
 }

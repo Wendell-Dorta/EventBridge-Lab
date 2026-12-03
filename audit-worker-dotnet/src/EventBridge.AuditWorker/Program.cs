@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using EventBridge.AuditWorker.Infrastructure;
 using EventBridge.AuditWorker.Services;
@@ -87,6 +88,38 @@ app.Use(async (context, next) =>
 
 app.UseAuthentication();
 app.UseAuthorization();
+
+app.Use(async (context, next) =>
+{
+    var method = context.Request.Method;
+    var isMutating = HttpMethods.IsPost(method) || HttpMethods.IsPut(method) ||
+                     HttpMethods.IsPatch(method) || HttpMethods.IsDelete(method);
+
+    if (isMutating &&
+        context.Request.Cookies.ContainsKey("eb_access_token") &&
+        string.IsNullOrWhiteSpace(context.Request.Headers.Authorization))
+    {
+        var csrfCookie = context.Request.Cookies["XSRF-TOKEN"];
+        var csrfHeader = context.Request.Headers["X-XSRF-TOKEN"].ToString();
+        var valid = !string.IsNullOrEmpty(csrfCookie) &&
+                    !string.IsNullOrEmpty(csrfHeader) &&
+                    csrfCookie.Length == csrfHeader.Length &&
+                    CryptographicOperations.FixedTimeEquals(
+                        Encoding.UTF8.GetBytes(csrfCookie),
+                        Encoding.UTF8.GetBytes(csrfHeader));
+
+        if (!valid)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            context.Response.ContentType = "application/problem+json";
+            await context.Response.WriteAsync(
+                """{"type":"https://eventbridge.local/errors/csrf","title":"Forbidden","status":403,"detail":"Invalid or missing X-XSRF-TOKEN"}""");
+            return;
+        }
+    }
+
+    await next();
+});
 
 app.MapGet("/health", () => Results.Ok(new { status = "UP", service = "audit-worker-dotnet" }));
 
