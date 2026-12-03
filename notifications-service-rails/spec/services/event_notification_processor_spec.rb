@@ -47,8 +47,12 @@ RSpec.describe EventNotificationProcessor do
       traceId: "trace-cancel-02"
     }.to_json
 
+    allow(Resolv).to receive(:getaddresses).with("hooks.example.com").and_return(["93.184.216.34"])
+
     fake_http = instance_double(Net::HTTP)
+    allow(fake_http).to receive(:ipaddr=)
     allow(fake_http).to receive(:use_ssl=)
+    allow(fake_http).to receive(:verify_mode=)
     allow(fake_http).to receive(:open_timeout=)
     allow(fake_http).to receive(:read_timeout=)
     fake_response = instance_double(Net::HTTPResponse, code: "200")
@@ -60,5 +64,6 @@ RSpec.describe EventNotificationProcessor do
     expect(deliveries.first.status).to eq("DELIVERED")
     expect(deliveries.first.signature_header).to start_with("sha256=")
     expect(deliveries.first.response_code).to eq(200)
+    expect(fake_http).to have_received(:ipaddr=).with("93.184.216.34")
   end
 end

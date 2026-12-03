@@ -80,7 +80,7 @@ class EventNotificationProcessor
 
       res = http.request(req)
       code = res.code.to_i
-      status = res.is_a?(Net::HTTPSuccess) ? "DELIVERED" : "FAILED"
+      status = code.between?(200, 299) ? "DELIVERED" : "FAILED"
       error_msg = "HTTP #{code}" unless status == "DELIVERED"
     rescue StandardError => e
       status = "FAILED"
