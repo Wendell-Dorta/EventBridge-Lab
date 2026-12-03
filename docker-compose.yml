@@ -132,9 +132,9 @@ services:
       - internal
     healthcheck:
       test: ["CMD-SHELL", "ruby -rnet/http -e \"exit(Net::HTTP.get_response(URI('http://127.0.0.1:3001/api/v1/notifications/health')).code == '200' ? 0 : 1)\""]
-      interval: 10s
+      interval: 3s
       timeout: 5s
-      retries: 10
+      retries: 15
     depends_on:
       postgres:
         condition: service_healthy
@@ -167,7 +167,7 @@ services:
       rabbitmq:
         condition: service_healthy
       notifications-service-rails:
-        condition: service_healthy
+        condition: service_started
 
   web-frontend-angular:
     build:
