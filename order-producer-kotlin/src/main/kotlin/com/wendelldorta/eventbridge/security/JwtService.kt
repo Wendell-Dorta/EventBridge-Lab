@@ -30,7 +30,7 @@ class JwtService(
             .claim("customerScope", principal.customerScope)
             .issuedAt(Date.from(now))
             .expiration(Date.from(expiration))
-            .signWith(key)
+            .signWith(key, Jwts.SIG.HS256)
             .compact()
     }
 

@@ -9,7 +9,7 @@ Bundler.require(*Rails.groups)
 
 module NotificationsService
   class Application < Rails::Application
-    config.load_defaults 7.2
+    config.load_defaults 8.0
     config.api_only = true
     config.time_zone = "UTC"
 

@@ -11,7 +11,7 @@ class JwtAuthenticator
       secret,
       true,
       {
-        algorithm: "HS256",
+        algorithms: %w[HS256 HS384 HS512],
         iss: ISSUER,
         verify_iss: true
       }
